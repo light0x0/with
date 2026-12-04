@@ -28,18 +28,111 @@ pub type List[T]  {
 }
 
 
+fn checked_len32(n: i64) -> i32:
+    if n < 0 or n > 2147483647: panic("collection length does not fit in len32()")
+    n as i32
+
+fn checked_ulen32(n: i64) -> u32:
+    if n < 0 or n > 4294967295: panic("collection length does not fit in ulen32()")
+    n as u32
+
 impl[T] List[T]:
     /// The number of elements (D108). Declared here, as D110 asks of every
     /// built-in method: calls, method values (`List[T].len`), move checking
     /// and lowering read this one signature (#3483, the first of them).
-    pub comptime fn len() -> isize: self.len as isize
+    pub comptime fn len() -> isize: len as isize
+    pub fn len32() -> i32: checked_len32(len)
+    pub fn len64() -> i64: len
+    pub fn ulen32() -> u32: checked_ulen32(len)
 
     /// Whether the list has no elements.
-    pub fn is_empty() -> bool: self.len == 0
+    pub comptime fn is_empty() -> bool: len == 0
+
+    /// Whether any element equals `value`.
+    pub comptime fn contains(value: &T) -> bool:
+        var i: i64 = 0
+        while i < len:
+            if self[i] == value:
+                return true
+            i += 1
+        false
+
+    /// Remove and return the last element, or `None` if the list is empty.
+    pub comptime mut fn pop() -> Option[T]:
+        if len <= 0:
+            return None
+        let last = len - 1
+        let es = sizeof[T]()
+        let item: T = unsafe { *((ptr as i64 + last * es) as *mut T) }
+        with_vec_remove_es((&raw mut self) as *mut u8, last, es)
+        Some(item)
+
+    /// Remove and return the element at `index`, shifting later elements down.
+    pub comptime mut fn remove(index: i64) -> T:
+        if index < 0 or index >= len:
+            panic("List index out of bounds")
+        let es = sizeof[T]()
+        let item: T = unsafe { *((ptr as i64 + index * es) as *mut T) }
+        with_vec_remove_es((&raw mut self) as *mut u8, index, es)
+        item
+
+    /// Remove every element, dropping each in order and keeping capacity.
+    pub comptime mut fn clear():
+        let n = len
+        if n > 0:
+            let base = ptr as i64
+            let es = sizeof[T]()
+            var i: i64 = 0
+            while i < n:
+                let slot = (base + i * es) as *mut T
+                let _old: T = unsafe { *slot }
+                i += 1
+        with_vec_clear((&raw mut self) as *mut u8)
 
     /// §9.7: a small remainder keeps the whole original buffer alive;
     /// `shrink_to_fit` releases the prefix and the spare capacity.
     pub mut fn shrink_to_fit(): with_vec_shrink_to_fit_es((&raw mut self) as *mut u8, sizeof[T]())
+
+    /// Scoped mutable handle to the element at `index`.
+    pub mut fn slot(index: isize) -> ListSlot[T]:
+        let idx = index as i64
+        if idx < 0 or idx >= len: panic("List.slot index out of bounds")
+        ListSlot { data_ptr: ptr as i64, index: idx }
+
+    /// Two distinct scoped mutable handles into the same list.
+    pub mut fn get_disjoint(a: isize, b: isize) -> (ListSlot[T], ListSlot[T]):
+        let ia = a as i64
+        let ib = b as i64
+        if ia < 0 or ia >= len or ib < 0 or ib >= len or ia == ib:
+            panic("List.get_disjoint requires distinct in-bounds indices")
+        (
+            ListSlot { data_ptr: ptr as i64, index: ia },
+            ListSlot { data_ptr: ptr as i64, index: ib },
+        )
+
+    /// Scoped sub-range view over `r.start..r.end`.
+    @[iter_of_self]
+    pub fn range(r: Range[isize]) -> ListRange[T]:
+        let start = r.start as i64
+        let end = r.end as i64
+        if start < 0 or end > len or start > end:
+            panic("List.range index out of bounds")
+        ListRange { data_ptr: ptr as i64, offset: start, len: end - start }
+
+    /// Split into two scoped sub-range views at `mid`.
+    @[iter_of_self]
+    pub fn split_at(mid: isize) -> (ListRange[T], ListRange[T]):
+        let idx = mid as i64
+        if idx < 0 or idx > len: panic("split_at index out of bounds")
+        (
+            ListRange { data_ptr: ptr as i64, offset: 0, len: idx },
+            ListRange { data_ptr: ptr as i64, offset: idx, len: len - idx },
+        )
+
+    /// Iterator yielding `ListSlot[T]` handles for in-place element mutation (§19.5).
+    @[iter_of_self]
+    pub mut fn iter_place() -> ListIterPlace[T]:
+        ListIterPlace { data_ptr: ptr as i64, len, idx: 0 }
 
     /// D117 (§9.5, §13.3): the expression forms of `[first, ..rest]`. On a
     /// place `first()` and `last()` observe (`Option[&T]`: "is there a first
@@ -68,7 +161,7 @@ impl[T: Clone] Clone for List[T]:
     fn clone() -> Self:
         var out: List[T] = List.new()
         var index: i64 = 0
-        while index < self.len():
+        while index < len():
             let item = self[index]
             comptime if T.is_copy():
                 out.push(item)
@@ -790,7 +883,7 @@ pub fn fence(order: Order) -> Unit:
 /// Lock-free atomic operations on integer types.
 /// Create with `Atomic.new(0)`, read with `.load(.acquire)`,
 /// write with `.store(val, .release)`.
-pub type Atomic[T]  {
+pub resource type Atomic[T] {
     val: T,
 }
 
@@ -806,14 +899,14 @@ pub type ListSlot[T] ephemeral { data_ptr: i64, index: i64 }
 impl[T: Copy] ListSlot[T]:
     /// Copy out the element at this slot. Requires `T: Copy`.
     pub fn get() -> T:
-        let slot = (self.data_ptr + self.index * sizeof[T]()) as *const T
+        let slot = (data_ptr + index * sizeof[T]()) as *const T
         let v: &T = unsafe { &*slot }
         *v
 
 impl[T] ListSlot[T]:
     /// Replace the element at this slot, dropping the previous occupant.
     pub fn set(value: T):
-        let slot = (self.data_ptr + self.index * sizeof[T]()) as *mut T
+        let slot = (data_ptr + index * sizeof[T]()) as *mut T
         let _old: T = unsafe { *slot }
         unsafe { *slot = value }
 
@@ -881,6 +974,28 @@ impl[T] ListIterPlace[T]:
 ///       e.or_insert(default)
 pub type HashMapEntry[K, V] ephemeral { map_ptr: i64, key: K }
 
+impl[K: Copy, V: Copy] HashMapEntry[K, V]:
+    /// Insert `default` if absent and return a copy of the stored value. Requires `V: Copy`.
+    pub fn or_insert(default: V) -> V:
+        let m = (&raw const self.map_ptr) as *mut HashMap[K, V]
+        unsafe:
+            if not (*m).contains(&self.key):
+                (*m).insert(self.key, default)
+            *((*m).get(&self.key).unwrap())
+
+    /// Copy out the value stored under this entry's key. Requires `V: Copy`.
+    pub fn get() -> V:
+        let m = (&raw const self.map_ptr) as *const HashMap[K, V]
+        unsafe:
+            *((*m).get(&self.key).unwrap())
+
+impl[K: Copy, V] HashMapEntry[K, V]:
+    /// Store `value` under this entry's key, dropping any previous value.
+    pub fn set(value: V):
+        let m = (&raw const self.map_ptr) as *mut HashMap[K, V]
+        unsafe:
+            (*m).insert(self.key, value)
+
 // ── Iterators ─────────────────────────────────────────────────────
 
 /// The observing iterator over a `List[T]` (§13.1, #2220 step 2): a view of
@@ -924,6 +1039,7 @@ impl[T] Iter[&T] for SliceIter[T]:
         self.idx += 1
         &self.data[i]
 
+@[iter_of_self]
 pub fn slice_iter[T](s: []T) -> SliceIter[T]: SliceIter { data: s, idx: 0 }
 
 /// A range's `iter()` (#2544, §4.7, §13.5): counts from `start` up to `end`
@@ -947,7 +1063,6 @@ impl[T: One + Ord] Iter[T] for RangeIter[T]:
 pub fn range_iter[T](r: Range[T]) -> RangeIter[T]: RangeIter { cur: r.start, end: r.end, inclusive: false, done: false }
 pub fn range_iter_inclusive[T](r: RangeInclusive[T]) -> RangeIter[T]: RangeIter { cur: r.start, end: r.end, inclusive: true, done: false }
 
-/// Each element with its index (§13.5): `for (i, x) in xs.enumerate():`.
 impl[T] List[T]:
     // D100 (§18.3): List's fields are private to std. The buffer's address,
     // for a C call or a runtime helper; reading through it is `unsafe`.
@@ -957,10 +1072,6 @@ impl[T] List[T]:
     // lives in the frame or in static data owns no buffer (capacity 0 in
     // the header, §4.3c): it holds exactly its elements.
     pub fn capacity() -> i64: if self.cap == 0: self.len else: self.cap
-
-    // The result type is the body's: over elements that own something
-    // `iter()` yields views (#2145), so the pairs hold `&T`.
-    fn enumerate(): self.iter() |> enumerate()
 
 /// Consuming iterator over List[T] (§13, D33). Obtain via `vec.into_iter()`:
 /// the List moves into the iterator and each `.next()` moves one element out.
@@ -981,8 +1092,8 @@ impl[T] Iter[T] for ListIntoIter[T]:
     // remove(0) is D27's proven element transfer, and the runtime takes the
     // head by advancing the buffer's start (D115), O(1) per element (#938).
     mut fn next() -> Option[T]:
-        if self.list.len() == 0: return None
-        self.list.remove(0)
+        if list.len() == 0: return None
+        list.remove(0)
 
 // ── Map traversal (D44) ───────────────────────────────────────────
 // The observing traversals of a keyed map: concrete ephemeral structs over a
@@ -1043,7 +1154,136 @@ impl[K, V] Iter[&V] for MapValues[K, V]:
         self.at = slot + 1
         Some(self.source.value_at(slot))
 
+fn hm_step_val[V](cur: Option[V], delta: i64) -> V:
+    let base: i64 = match cur:
+        Some(v) =>
+            comptime if V.name() == "i64": v
+            else if V.name() == "i32": v as i64
+            else if V.name() == "i16": v as i64
+            else if V.name() == "i8": v as i64
+            else if V.name() == "isize": v as i64
+            else if V.name() == "u64": v as i64
+            else if V.name() == "u32": v as i64
+            else if V.name() == "u16": v as i64
+            else if V.name() == "u8": v as i64
+            else if V.name() == "usize": v as i64
+            else: 0
+        None => 0
+    let n = base + delta
+    comptime if V.name() == "i64": n
+    else if V.name() == "i32": n as i32
+    else if V.name() == "i16": n as i16
+    else if V.name() == "i8": n as i8
+    else if V.name() == "isize": n as isize
+    else if V.name() == "u64": n as u64
+    else if V.name() == "u32": n as u32
+    else if V.name() == "u16": n as u16
+    else if V.name() == "u8": n as u8
+    else if V.name() == "usize": n as usize
+    else: panic("HashMap.increment/decrement require an integer value type")
+
+impl[K: Copy, V] HashMap[K, V]:
+    /// Update the value for `key` by applying `f` to the existing value or `default` if absent.
+    pub mut fn update(key: &K, default: V, f: fn(V) -> V):
+        let cur = match remove(key):
+            Some(v) => v
+            None => default
+        insert(*key, f(cur))
+
+    /// Increment the integer count at `key` by 1, inserting 1 if absent.
+    pub mut fn increment(key: &K):
+        insert(*key, hm_step_val(remove(key), 1))
+
+    /// Decrement the integer count at `key` by 1, inserting -1 if absent.
+    pub mut fn decrement(key: &K):
+        insert(*key, hm_step_val(remove(key), -1))
+
+fn hashmap_raw[K, V](m: &HashMap[K, V]) -> *mut u8:
+    unsafe { *(&raw const *m as *const *mut u8) }
+
+fn hashset_raw[T](s: &HashSet[T]) -> *mut u8:
+    unsafe { *(&raw const *s as *const *mut u8) }
+
 impl[K, V] HashMap[K, V]:
+    pub comptime fn len() -> isize: with_hashmap_len(hashmap_raw(self)) as isize
+    pub fn len32() -> i32: checked_len32(self.len())
+    pub fn len64() -> i64: self.len()
+    pub fn ulen32() -> u32: checked_ulen32(self.len())
+    pub fn is_empty() -> bool: self.len() == 0
+
+    /// Whether `key` is present in the map.
+    pub comptime fn contains(key: &K) -> bool:
+        with_hashmap_contains(hashmap_raw(self), &raw const *key as *const u8, 0) != 0
+
+    /// Observe the value stored under `key`, if present (D22).
+    pub comptime fn get(key: &K) -> Option[&V] from self:
+        let slot = with_hashmap_get_ptr(hashmap_raw(self), &raw const *key as *const u8, 0)
+        if slot == null: return None
+        Some(unsafe { &*(slot as *const V) })
+
+    /// Store `value` under `key`; if `key` is already present, drop the previous value and replace it.
+    pub comptime mut fn insert(key: K, value: V):
+        let mp = hashmap_raw(self)
+        let idx = with_hashmap_find_entry(mp, &raw const key as *const u8, 0)
+        if idx >= 0:
+            let vp = with_hashmap_value_ptr_at(mp, idx) as *mut V
+            let _old: V = unsafe { *vp }
+            unsafe { *vp = value }
+            return
+        let e = with_hashmap_insert_new_entry(mp, &raw const key as *const u8, &raw const value as *const u8, 0)
+        unsafe:
+            *(with_hashmap_key_ptr_at(mp, e) as *mut K) = key
+            *(with_hashmap_value_ptr_at(mp, e) as *mut V) = value
+
+    /// Remove `key` from the map and return its stored value, or `None` if absent.
+    pub comptime mut fn remove(key: &K) -> Option[V]:
+        let mp = hashmap_raw(self)
+        let slot = with_hashmap_find_slot(mp, &raw const *key as *const u8, 0)
+        if slot < 0: return None
+        let idx = with_hashmap_slot_entry(mp, slot)
+        let _k: K = unsafe { *(with_hashmap_key_ptr_at(mp, idx) as *mut K) }
+        let v: V = unsafe { *(with_hashmap_value_ptr_at(mp, idx) as *mut V) }
+        with_hashmap_remove_slot(mp, slot)
+        Some(v)
+
+    /// Remove every entry, dropping keys and values while keeping capacity.
+    pub comptime mut fn clear():
+        let mp = hashmap_raw(self)
+        if mp == null: return
+        let n = with_hashmap_capacity(mp)
+        var i: i64 = 0
+        while i < n:
+            if with_hashmap_slot_occupied(mp, i) != 0:
+                let _k: K = unsafe { *(with_hashmap_key_ptr_at(mp, i) as *mut K) }
+                let _v: V = unsafe { *(with_hashmap_value_ptr_at(mp, i) as *mut V) }
+            i += 1
+        with_hashmap_clear(mp)
+
+    fn slot_count() -> i64: with_hashmap_capacity(hashmap_raw(self))
+    fn slot_live(index: i64) -> bool: with_hashmap_slot_occupied(hashmap_raw(self), index) != 0
+    fn slot_key(index: i64) -> &K from self:
+        let p = with_hashmap_key_ptr_at(hashmap_raw(self), index)
+        if p == null: panic("map slot holds no entry: slot_key/slot_value read a removed or out-of-range slot")
+        unsafe { &*(p as *const K) }
+    fn slot_value(index: i64) -> &V from self:
+        let p = with_hashmap_value_ptr_at(hashmap_raw(self), index)
+        if p == null: panic("map slot holds no entry: slot_key/slot_value read a removed or out-of-range slot")
+        unsafe { &*(p as *const V) }
+    mut fn slot_take(index: i64) -> (K, V):
+        let mp = hashmap_raw(self)
+        let kp = with_hashmap_key_ptr_at(mp, index)
+        let vp = with_hashmap_value_ptr_at(mp, index)
+        if kp == null or vp == null:
+            panic("map slot holds no entry: slot_take moved from a removed or out-of-range slot")
+        let k: K = unsafe { *(kp as *mut K) }
+        let v: V = unsafe { *(vp as *mut V) }
+        with_hashmap_take_at(mp, index, null, null)
+        (k, v)
+
+    /// Return a scoped mutable handle to the entry for `key`.
+    pub mut fn entry(key: K) -> HashMapEntry[K, V]:
+        HashMapEntry { map_ptr: unsafe { *(&raw const self as *const i64) }, key }
+
     @[iter_of_self]
     pub fn iter() -> MapIter[K, V]: MapIter { source: .Hash(self), at: 0 }
 
@@ -1141,6 +1381,54 @@ impl[T] Iter[&T] for SetIter[T]:
         None
 
 impl[T] HashSet[T]:
+    pub comptime fn len() -> isize: with_hashmap_len(hashset_raw(self)) as isize
+    pub fn len32() -> i32: checked_len32(self.len())
+    pub fn len64() -> i64: self.len()
+    pub fn ulen32() -> u32: checked_ulen32(self.len())
+    pub fn is_empty() -> bool: self.len() == 0
+
+    /// Whether `value` is present in the set.
+    pub comptime fn contains(value: &T) -> bool:
+        with_hashmap_contains(hashset_raw(self), &raw const *value as *const u8, 0) != 0
+
+    /// Add `value` to the set. If already present, the incoming value is dropped.
+    pub comptime mut fn insert(value: T):
+        let sp = hashset_raw(self)
+        if with_hashmap_find_entry(sp, &raw const value as *const u8, 0) >= 0:
+            return
+        var present: u8 = 1
+        let e = with_hashmap_insert_new_entry(sp, &raw const value as *const u8, &raw const present as *const u8, 0)
+        unsafe { *(with_hashmap_key_ptr_at(sp, e) as *mut T) = value }
+
+    /// Remove `value` from the set; returns `true` if it was present.
+    pub comptime mut fn remove(value: &T) -> bool:
+        let sp = hashset_raw(self)
+        let slot = with_hashmap_find_slot(sp, &raw const *value as *const u8, 0)
+        if slot < 0: return false
+        let idx = with_hashmap_slot_entry(sp, slot)
+        let _k: T = unsafe { *(with_hashmap_key_ptr_at(sp, idx) as *mut T) }
+        with_hashmap_remove_slot(sp, slot)
+        true
+
+    /// Remove every element, dropping each while keeping capacity.
+    pub comptime mut fn clear():
+        let sp = hashset_raw(self)
+        if sp == null: return
+        let n = with_hashmap_capacity(sp)
+        var i: i64 = 0
+        while i < n:
+            if with_hashmap_slot_occupied(sp, i) != 0:
+                let _k: T = unsafe { *(with_hashmap_key_ptr_at(sp, i) as *mut T) }
+            i += 1
+        with_hashmap_clear(sp)
+
+    fn slot_count() -> i64: with_hashmap_capacity(hashset_raw(self))
+    fn slot_live(index: i64) -> bool: with_hashmap_slot_occupied(hashset_raw(self), index) != 0
+    fn slot_key(index: i64) -> &T from self:
+        let p = with_hashmap_key_ptr_at(hashset_raw(self), index)
+        if p == null: panic("map slot holds no entry: slot_key/slot_value read a removed or out-of-range slot")
+        unsafe { &*(p as *const T) }
+
     @[iter_of_self]
     pub fn iter() -> SetIter[T]: SetIter { set: self, at: 0 }
 
@@ -1192,10 +1480,10 @@ impl[T] Iter[&T] for ListIter[T]:
     // The tail is the Option (D103). The return stays written until a
     // generic impl takes it from the trait (D140, #2531).
     mut fn next() -> Option[&T]:
-        if self.idx >= self.list.len(): return None
-        let i = self.idx
-        self.idx += 1
-        &self.list[i]
+        if idx >= list.len(): return None
+        let i = idx
+        idx += 1
+        &list[i]
 
 // #2152 (§13.1, §13.5): every adapter is an iterator, so a `for` steps
 // through it. Each `next` is the adapter's own.
@@ -1487,10 +1775,89 @@ pub fn iter_max_views[T: Ord, I: Iter[&T]](iter: I) -> Option[T]:
                     Some(b) => if x.cmp(&b) > 0: best = Some(x)
     best
 
-/// `it.min_by(f)` / `it.max_by(f)`: by a comparison `f(a, b)` that is
+/// `it.min_by(key)` / `it.max_by(key)`: the element with the least / greatest
+/// key `key(&x)` (`K: Ord`), `None` when empty; the first of equals wins.
+/// `T` itself need not implement `Ord`. (D268)
+pub fn iter_min_by[T, K: Ord, I: Iter[T]](iter: I, key: fn(&T) -> K) -> Option[T]:
+    var i = iter
+    var best: Option[T] = None
+    var best_key: Option[K] = None
+    while true:
+        match i.next():
+            None => break
+            Some(x) =>
+                let k = key(&x)
+                match best_key:
+                    None =>
+                        best = Some(x)
+                        best_key = Some(k)
+                    Some(bk) =>
+                        if k.cmp(&bk) < 0:
+                            best = Some(x)
+                            best_key = Some(k)
+    best
+
+pub fn iter_min_by_views[T, K: Ord, I: Iter[&T]](iter: I, key: fn(&T) -> K) -> Option[T]:
+    var i = iter
+    var best: Option[T] = None
+    var best_key: Option[K] = None
+    while true:
+        match i.next():
+            None => break
+            Some(x) =>
+                let k = key(x)
+                match best_key:
+                    None =>
+                        best = Some(x)
+                        best_key = Some(k)
+                    Some(bk) =>
+                        if k.cmp(&bk) < 0:
+                            best = Some(x)
+                            best_key = Some(k)
+    best
+
+pub fn iter_max_by[T, K: Ord, I: Iter[T]](iter: I, key: fn(&T) -> K) -> Option[T]:
+    var i = iter
+    var best: Option[T] = None
+    var best_key: Option[K] = None
+    while true:
+        match i.next():
+            None => break
+            Some(x) =>
+                let k = key(&x)
+                match best_key:
+                    None =>
+                        best = Some(x)
+                        best_key = Some(k)
+                    Some(bk) =>
+                        if k.cmp(&bk) > 0:
+                            best = Some(x)
+                            best_key = Some(k)
+    best
+
+pub fn iter_max_by_views[T, K: Ord, I: Iter[&T]](iter: I, key: fn(&T) -> K) -> Option[T]:
+    var i = iter
+    var best: Option[T] = None
+    var best_key: Option[K] = None
+    while true:
+        match i.next():
+            None => break
+            Some(x) =>
+                let k = key(x)
+                match best_key:
+                    None =>
+                        best = Some(x)
+                        best_key = Some(k)
+                    Some(bk) =>
+                        if k.cmp(&bk) > 0:
+                            best = Some(x)
+                            best_key = Some(k)
+    best
+
+/// `it.min_with(f)` / `it.max_with(f)`: by a comparison `f(a, b)` that is
 /// negative, zero or positive as `a` is less than, equal to or greater
-/// than `b`; the first of equals wins.
-pub fn iter_min_by[T, I: Iter[T]](iter: I, f: fn(&T, &T) -> i32) -> Option[T]:
+/// than `b`; the first of equals wins. (D268)
+pub fn iter_min_with[T, I: Iter[T]](iter: I, f: fn(&T, &T) -> i32) -> Option[T]:
     var i = iter
     var best: Option[T] = None
     while true:
@@ -1505,7 +1872,7 @@ pub fn iter_min_by[T, I: Iter[T]](iter: I, f: fn(&T, &T) -> i32) -> Option[T]:
 // Over views of Copy values the comparator takes the values (D111: a value
 // has no identity, so it is passed by copy; `cmp(a: i32, b: i32)` is how
 // one is written).
-pub fn iter_min_by_views[T, I: Iter[&T]](iter: I, f: fn(T, T) -> i32) -> Option[T]:
+pub fn iter_min_with_views[T, I: Iter[&T]](iter: I, f: fn(T, T) -> i32) -> Option[T]:
     var i = iter
     var best: Option[T] = None
     while true:
@@ -1517,7 +1884,7 @@ pub fn iter_min_by_views[T, I: Iter[&T]](iter: I, f: fn(T, T) -> i32) -> Option[
                     Some(b) => if f(x, b) < 0: best = Some(x)
     best
 
-pub fn iter_max_by[T, I: Iter[T]](iter: I, f: fn(&T, &T) -> i32) -> Option[T]:
+pub fn iter_max_with[T, I: Iter[T]](iter: I, f: fn(&T, &T) -> i32) -> Option[T]:
     var i = iter
     var best: Option[T] = None
     while true:
@@ -1529,7 +1896,7 @@ pub fn iter_max_by[T, I: Iter[T]](iter: I, f: fn(&T, &T) -> i32) -> Option[T]:
                     Some(b) => if f(&x, &b) > 0: best = Some(x)
     best
 
-pub fn iter_max_by_views[T, I: Iter[&T]](iter: I, f: fn(T, T) -> i32) -> Option[T]:
+pub fn iter_max_with_views[T, I: Iter[&T]](iter: I, f: fn(T, T) -> i32) -> Option[T]:
     var i = iter
     var best: Option[T] = None
     while true:
@@ -1953,6 +2320,40 @@ pub fn iter_group_by_views[T, K: Key + Clone, I: Iter[&T]](iter: I, f: fn(&T) ->
                         grown.push(x)
                         groups.insert(k.clone(), grown)
                     None => groups.insert(k.clone(), [x])
+    groups
+
+// When `f` returns a view of a Copy key (e.g. `w => w[0..1]` returning `&str`),
+// materialize owned `K` keys so the returned map owns its keys and drops them cleanly.
+pub fn iter_group_by_view_keys[T, K: Key + Copy, I: Iter[&T]](iter: I, f: fn(&T) -> &K) -> HashMap[K, List[T]]:
+    var i = iter
+    var groups: HashMap[K, List[T]] = HashMap.new()
+    while true:
+        match i.next():
+            None => break
+            Some(x) =>
+                let k: K = *f(x)
+                match groups.remove(k):
+                    Some(bucket) =>
+                        var grown = bucket
+                        grown.push(x)
+                        groups.insert(k, grown)
+                    None => groups.insert(k, [x])
+    groups
+
+pub fn iter_group_by_owned_view_keys[T, K: Key + Copy, I: Iter[T]](iter: I, f: fn(&T) -> &K) -> HashMap[K, List[T]]:
+    var i = iter
+    var groups: HashMap[K, List[T]] = HashMap.new()
+    while true:
+        match i.next():
+            None => break
+            Some(x) =>
+                let k: K = *f(x)
+                match groups.remove(k):
+                    Some(bucket) =>
+                        var grown = bucket
+                        grown.push(x)
+                        groups.insert(k, grown)
+                    None => groups.insert(k, [x])
     groups
 
 // ── §13.3 standalone constructors ───────────────────────────────────

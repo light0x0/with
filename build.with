@@ -1111,7 +1111,7 @@ fn gate_fixed_targets() -> List[str]:
     // Built by push: the pinned seed evaluating build.with cannot take .len() of a
     // collection literal (the #1122 class).
     var fixed: List[str] = List.new()
-    for name in "build selfcheck reseed-check-build-w abi-hash-check unit-return-review spec-inventory-check doc-path-check freeze-door-check sema-order-check examples-tests benchmarks-check c-migrator-basic-tests deep-debug-tool-tests user-programs-safe no-host-toolchain every-target-check uat-platform-passes-check source-fetch-tests source-cache-tests corpus-integrity-check corpus-promote-guard-check build-budget-check ceremony-check ceremony-census".split(" "): fixed.push(name.clone())
+    for name in "build selfcheck reseed-check-build-w abi-hash-check unit-return-review spec-inventory-check doc-path-check freeze-door-check seq-overlap-check sema-order-check examples-tests benchmarks-check c-migrator-basic-tests deep-debug-tool-tests user-programs-safe no-host-toolchain every-target-check uat-platform-passes-check source-fetch-tests source-cache-tests corpus-integrity-check corpus-promote-guard-check build-budget-check ceremony-check ceremony-census".split(" "): fixed.push(name.clone())
     fixed
 
 fn gate_times_ledger_path() -> str: "out/.build-state/battery-times.tsv"
@@ -3116,11 +3116,12 @@ fn run_deep_debug_tool_tests_action(ctx: ActionCtx) -> i32:
     let rebind_source =
         "type Pair { a: i32, b: i32 }\n\n" ++
         "pub type P { vars: List[i32] }\n\n" ++
-        "pub fn P.set(move self: Self, v: i32) -> P:\n" ++
-        "    var owned = self\n" ++
-        "    let pair = Pair { a: v, b: v }\n" ++
-        "    owned.vars.push(pair.a)\n" ++
-        "    owned\n\n" ++
+        "impl P:\n" ++
+        "    pub move fn set(v: i32) -> P:\n" ++
+        "        var owned = self\n" ++
+        "        let pair = Pair { a: v, b: v }\n" ++
+        "        owned.vars.push(pair.a)\n" ++
+        "        owned\n\n" ++
         "fn main:\n" ++
         "    var p = P { vars: List.new() }\n" ++
         "    p = p.set(1)\n" ++
@@ -3651,6 +3652,16 @@ pub fn build(ctx: BuildCtx) -> Build:
     freeze_door_check = freeze_door_check.write_scope("out/.build-state")
     for dir in ["src", "lib", "tools", "rt"]: freeze_door_check = freeze_door_check.input(dir)
     out = out.add_target(freeze_door_check)
+
+    // D266 (§13.5): a sequence's own method (public or private) may not overlap
+    // an iterator adapter unless granted in build/seq-overlap-allowances.tsv.
+    var seq_overlap_check = target_new(.Action, "seq-overlap-check", "").output("out/.build-state/seq-overlap-check.txt")
+    seq_overlap_check.action = run_seq_overlap_check_action
+    seq_overlap_check = seq_overlap_check.write_scope("out/.build-state")
+    seq_overlap_check = seq_overlap_check.input("lib/std")
+    seq_overlap_check = seq_overlap_check.input("src/BuiltinSigs.with")
+    seq_overlap_check = seq_overlap_check.input("build/seq-overlap-allowances.tsv")
+    out = out.add_target(seq_overlap_check)
 
     var spec_inventory = target_new(.Action, "spec-inventory-check", "").output("out/.build-state/spec-inventory-check.txt")
     spec_inventory.action = run_check_spec_inventory_action
@@ -4628,6 +4639,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     gate_fast = gate_fast.dep("ceremony-census-lexical")
     gate_fast = gate_fast.dep("doc-path-check")
     gate_fast = gate_fast.dep("freeze-door-check")
+    gate_fast = gate_fast.dep("seq-overlap-check")
     gate_fast = gate_fast.dep("spec-inventory-check")
     out = out.add_target(gate_fast)
     var rt_decl_audit = test_lane(.Action, "rt-decl-audit", "").output("out/rt-decl-audit")

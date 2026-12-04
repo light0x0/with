@@ -567,10 +567,12 @@ impl Counter:
 fn Counter.zero() -> Counter: Counter { n: 0 }   // top level: associated
 ```
 
-*Transition:* the explicit receiver-parameter forms (`self: &Self`,
-`mut self: Self`, `move self: Self`) remain accepted while the compiler and
-stdlib migrate to the keyword form; the parser desugars the keyword form to
-them. See `docs/proposals/eliminate-self.md` for the phased plan.
+*Status:* explicit receiver parameters (`self: &Self`, `mut self: Self`,
+`move self: Self`) outside a `trait` body — and `mut`/`move` explicit
+receivers inside a `trait` body — are refused with a fix-it pointing to
+`fn` / `mut fn` / `move fn` (`with fix-ceremony --apply`, `with migrate-receivers`).
+Inside a `trait` body, `fn m(self: &Self)` remains the D7 read-receiver carve-out.
+See `docs/proposals/eliminate-self.md`.
 
 **Any owner type may be extended, primitives and `str` included — the
 receiver mode decides by-place behavior, not the owner's type (D12).** A `mut fn`
@@ -679,8 +681,18 @@ place-preserving case for in-place mutation (D21):
 
 Stage lookup uses the piped value as a receiver when an applicable instance or
 extension method named `f` exists, so `x |> f(a)` resolves as `x.f(a)`; that
-method takes precedence over a same-named free function. If no applicable
-method exists, the stage uses the ordinary free-function form `f(x, a)`.
+method takes precedence over a same-named free function. When `x` is a sequence
+with no method named `f` and its canonical observing `.iter()` returns an
+iterator with an applicable `f`, the stage iterates `x` (§13.5, D142, D266) —
+so pipeline stage resolution tries the value's own applicable method first, then
+the iterator's applicable method, and then the ordinary free-function form
+`f(x, a)` (and `x.f(a)` resolves through the same first two steps).
+
+When ordinary pipeline resolution cannot apply a free function because the piped
+value does not satisfy its first parameter's iterator constraint, resolution is
+attempted with the value's canonical observing iterator. The resulting call must
+satisfy all ordinary type, ownership and applicability requirements. Ambiguity
+is an error.
 
 A generic method is applicable at a stage only when the stage can
 instantiate it: every type parameter is determined by the piped value,

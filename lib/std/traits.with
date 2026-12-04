@@ -241,6 +241,109 @@ impl MinMax for f64:
     fn max(other: f64) -> f64:
         if *self != *self: other else if other != other: *self else if other > *self: other else: *self
 
+// Float `abs` and `mul_add` declared in the library (#3483); their bodies call
+// the width-generic MathBuiltins `fabs` / `fma` (`llvm.fabs` / `llvm.fma` in
+// LLVM, `fabsf`/`fabs` and `fmaf`/`fma` in C).
+impl f32:
+    pub fn abs() -> f32: fabs(*self)
+    pub fn mul_add(a: f32, b: f32) -> f32: fma(*self, a, b)
+
+impl f64:
+    pub fn abs() -> f64: fabs(*self)
+    pub fn mul_add(a: f64, b: f64) -> f64: fma(*self, a, b)
+
+// Integer `rotate_left` and `rotate_right` declared in the library (#3483).
+// The count is taken modulo the width W (so negative counts rotate the other
+// way, matching LLVM `fshl`/`fshr` and comptime rotation), and both shift
+// counts stay strictly in `0..W` to avoid UB/poison at `n == 0`.
+impl u8:
+    pub fn rotate_left(n: isize) -> u8:
+        let s = (n & 7) as u32
+        let r = (8 - s) & 7
+        (*self << s) | (*self >> r)
+    pub fn rotate_right(n: isize) -> u8:
+        let s = (n & 7) as u32
+        let r = (8 - s) & 7
+        (*self >> s) | (*self << r)
+
+impl u16:
+    pub fn rotate_left(n: isize) -> u16:
+        let s = (n & 15) as u32
+        let r = (16 - s) & 15
+        (*self << s) | (*self >> r)
+    pub fn rotate_right(n: isize) -> u16:
+        let s = (n & 15) as u32
+        let r = (16 - s) & 15
+        (*self >> s) | (*self << r)
+
+impl u32:
+    pub fn rotate_left(n: isize) -> u32:
+        let s = (n & 31) as u32
+        let r = (32 - s) & 31
+        (*self << s) | (*self >> r)
+    pub fn rotate_right(n: isize) -> u32:
+        let s = (n & 31) as u32
+        let r = (32 - s) & 31
+        (*self >> s) | (*self << r)
+
+impl u64:
+    pub fn rotate_left(n: isize) -> u64:
+        let s = (n & 63) as u32
+        let r = (64 - s) & 63
+        (*self << s) | (*self >> r)
+    pub fn rotate_right(n: isize) -> u64:
+        let s = (n & 63) as u32
+        let r = (64 - s) & 63
+        (*self >> s) | (*self << r)
+
+impl u128:
+    pub fn rotate_left(n: isize) -> u128:
+        let s = (n & 127) as u32
+        let r = (128 - s) & 127
+        (*self << s) | (*self >> r)
+    pub fn rotate_right(n: isize) -> u128:
+        let s = (n & 127) as u32
+        let r = (128 - s) & 127
+        (*self >> s) | (*self << r)
+
+impl usize:
+    pub fn rotate_left(n: isize) -> usize:
+        let w = (sizeof[usize]() * 8) as u32
+        let m = w - 1
+        let s = (n & (m as isize)) as u32
+        let r = (w - s) & m
+        (*self << s) | (*self >> r)
+    pub fn rotate_right(n: isize) -> usize:
+        let w = (sizeof[usize]() * 8) as u32
+        let m = w - 1
+        let s = (n & (m as isize)) as u32
+        let r = (w - s) & m
+        (*self >> s) | (*self << r)
+
+impl i8:
+    pub fn rotate_left(n: isize) -> i8: (*self as u8).rotate_left(n) as i8
+    pub fn rotate_right(n: isize) -> i8: (*self as u8).rotate_right(n) as i8
+
+impl i16:
+    pub fn rotate_left(n: isize) -> i16: (*self as u16).rotate_left(n) as i16
+    pub fn rotate_right(n: isize) -> i16: (*self as u16).rotate_right(n) as i16
+
+impl i32:
+    pub fn rotate_left(n: isize) -> i32: (*self as u32).rotate_left(n) as i32
+    pub fn rotate_right(n: isize) -> i32: (*self as u32).rotate_right(n) as i32
+
+impl i64:
+    pub fn rotate_left(n: isize) -> i64: (*self as u64).rotate_left(n) as i64
+    pub fn rotate_right(n: isize) -> i64: (*self as u64).rotate_right(n) as i64
+
+impl i128:
+    pub fn rotate_left(n: isize) -> i128: (*self as u128).rotate_left(n) as i128
+    pub fn rotate_right(n: isize) -> i128: (*self as u128).rotate_right(n) as i128
+
+impl isize:
+    pub fn rotate_left(n: isize) -> isize: (*self as usize).rotate_left(n) as isize
+    pub fn rotate_right(n: isize) -> isize: (*self as usize).rotate_right(n) as isize
+
 // Core trait impls for primitive types
 
 impl Eq for i32: fn eq(other: &i32): *self == *other
@@ -520,10 +623,10 @@ pub type Zipped[A, B, L, R] { l: L, r: R }
 
 impl[A, B, L: Iter[A], R: Iter[B]] Iter[(A, B)] for Zipped[A, B, L, R]:
     mut fn next() -> Option[(A, B)]:
-        match self.l.next():
+        match l.next():
             None => None
             Some(x) =>
-                match self.r.next():
+                match r.next():
                     None => None
                     Some(y) => (x, y)
 
@@ -727,11 +830,11 @@ pub type Enumerated[T, I] { inner: I, index: i64 }
 
 impl[T, I: Iter[T]] Iter[(i64, T)] for Enumerated[T, I]:
     mut fn next() -> Option[(i64, T)]:
-        match self.inner.next():
+        match inner.next():
             None => None
             Some(x) =>
-                let i = self.index
-                self.index += 1
+                let i = index
+                index += 1
                 Some((i, x))
 
 pub fn iter_enumerate[T, I: Iter[T]](iter: I) -> Enumerated[T, I]: Enumerated { inner: iter, index: 0 }

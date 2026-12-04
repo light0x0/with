@@ -39,6 +39,10 @@ enum TypeKind: i32:
     // arguments (d0 = the value). Only ever a generic substitution, never
     // the type of a value.
     TY_CONST_INT = 24
+    // #1217: C's jmp_buf, modeled per target (size and alignment in
+    // TypeLayout). Opaque to With code; Copy; zero-valid; passed by pointer
+    // (`*mut c_jmp_buf`) to `setjmp` and `longjmp`.
+    TY_JMP_BUF = 25
 
 pub type TypeId = i32
 
@@ -116,8 +120,6 @@ enum MirIntrinsic: i32:
     LIST_LEN
     LIST_SET
     LIST_REMOVE
-    LIST_CLEAR
-    LIST_POP
     // D116: `a ++ b` over sequences builds a List (the call's result);
     // `a ++= b` extends the receiver (arg 0) by the sequence in arg 1.
     LIST_CONCAT
@@ -130,31 +132,16 @@ enum MirIntrinsic: i32:
     LIST_RESTORE_FRONT
     MAP_NEW
     MAP_INSERT
-    MAP_GET
-    MAP_CONTAINS
-    MAP_LEN
-    MAP_REMOVE
     COLLECTION_LITERAL
     MAP_LITERAL
-    OPT_IS_SOME
     OPT_UNWRAP
     OPT_EXPECT
     STR_LEN
     STR_CONTAINS_CHAR
-    STR_FIND
-    MAP_CLEAR
-    OPT_IS_NONE
-    MAP_INCREMENT
-    MAP_DECREMENT
-    MAP_UPDATE
-    LIST_CONTAINS
     ARR_LEN
     GENERIC_CALL
     DYN_VTABLE_CMP
     DYN_DOWNCAST
-    OPT_FILTER
-    ROTATE_LEFT
-    ROTATE_RIGHT
     LIST_WITH_CAPACITY
     LIST_NEW_IN
     FMT_TO_STR
@@ -167,7 +154,6 @@ enum MirIntrinsic: i32:
     CTZ
     BITREVERSE
     ABS
-    FMA
     ASM
     MULTI_INDEX
     MULTI_INDEX_SET
@@ -178,9 +164,7 @@ enum MirIntrinsic: i32:
     CHAN_CREATE
     CHAN_SEND
     CHAN_RECV
-    CHAN_CLOSE
     ASYNC_BLOCK_SPAWN
-    FIBER_IS_DONE
     FIBER_IS_CANCELLED
     FIBER_WAS_CANCELLED_RETURN
     FIBER_SET_CANCELLED_RETURN
@@ -209,14 +193,6 @@ enum MirIntrinsic: i32:
     FMT_BUF_WRITE_STR
     FMT_BUF_WRITE_FMT
     FMT_BUF_FINISH
-    LIST_SLOT
-    LIST_ITER_PLACE
-    MAP_ENTRY
-    ENTRY_OR_INSERT
-    ENTRY_GET
-    ENTRY_SET
-    LIST_GET_DISJOINT
-    LIST_RANGE
     SPLIT_AT
     SPLIT_AT_MUT
     LIST_GET_REF
@@ -225,15 +201,6 @@ enum MirIntrinsic: i32:
     FIBER_SELECT_BIASED
     FIBER_DETACH
     FIBER_DETACH_CANCEL
-    LIST_LEN32
-    LIST_LEN64
-    LIST_ULEN32
-    MAP_LEN32
-    MAP_LEN64
-    MAP_ULEN32
-    STR_LEN32
-    STR_LEN64
-    STR_ULEN32
     ARR_LEN32
     ARR_LEN64
     ARR_ULEN32
@@ -249,7 +216,6 @@ enum MirIntrinsic: i32:
     MAP_SLOT_OCCUPIED
     MAP_KEY_AT
     MAP_VALUE_AT
-    MAP_TAKE_AT
     // D63: `f.clone()` on a callable value — copies the pair; an owned
     // environment (a `move ||` closure's heap cell) is cloned by the cell's
     // clone fn.
@@ -261,6 +227,11 @@ enum MirIntrinsic: i32:
     VA_START
     VA_ARG
     VA_END
+    // #1217: C setjmp/longjmp lowered directly in the caller's stack frame
+    // with LLVM's `returns_twice` / `noreturn` attributes and the target's
+    // C runtime symbol (`_setjmp`/`_longjmp`, Windows `__intrinsic_setjmpex`/`longjmp`).
+    C_SETJMP
+    C_LONGJMP
     // §4.3d (D78): vector operations Sema decided (Sema.vector_ops).
     // SIMD_BITCAST: `.bits()` / `from_bits` — arg 0 reinterpreted as the
     // destination vector type. SIMD_SELECT: (mask, a, b) -> a lane where the
@@ -291,30 +262,9 @@ enum MirIntrinsic: i32:
 // List/HashMap, and compared throughout MIR lowering and codegen.
 impl Copy for MirIntrinsic
 
-// D44: the std-only slot accessors a map traversal walks (std.collections).
-fn mir_map_slot_intrinsic(name: &str) -> MirIntrinsic:
-    if name == "slot_count": return MirIntrinsic.MAP_CAPACITY
-    if name == "slot_live": return MirIntrinsic.MAP_SLOT_OCCUPIED
-    if name == "slot_key": return MirIntrinsic.MAP_KEY_AT
-    if name == "slot_value": return MirIntrinsic.MAP_VALUE_AT
-    if name == "slot_take": return MirIntrinsic.MAP_TAKE_AT
-    MirIntrinsic.NONE
-
 fn mir_len_method_intrinsic(base: MirIntrinsic, method_name: &str) -> MirIntrinsic:
     if method_name == "len":
         return base
-    if base == MirIntrinsic.LIST_LEN:
-        if method_name == "len32": return MirIntrinsic.LIST_LEN32
-        if method_name == "len64": return MirIntrinsic.LIST_LEN64
-        if method_name == "ulen32": return MirIntrinsic.LIST_ULEN32
-    if base == MirIntrinsic.MAP_LEN:
-        if method_name == "len32": return MirIntrinsic.MAP_LEN32
-        if method_name == "len64": return MirIntrinsic.MAP_LEN64
-        if method_name == "ulen32": return MirIntrinsic.MAP_ULEN32
-    if base == MirIntrinsic.STR_LEN:
-        if method_name == "len32": return MirIntrinsic.STR_LEN32
-        if method_name == "len64": return MirIntrinsic.STR_LEN64
-        if method_name == "ulen32": return MirIntrinsic.STR_ULEN32
     if base == MirIntrinsic.ARR_LEN:
         if method_name == "len32": return MirIntrinsic.ARR_LEN32
         if method_name == "len64": return MirIntrinsic.ARR_LEN64
@@ -331,26 +281,11 @@ enum MethodLowering: i32:
     PtrAsOption
     ExplicitDrop
     OptMap
-    OptAndThen
-    OptOrElse
-    OptFilter
-    OptInspect
     OptCopied
     OptCloned
-    OptZip
     OptUnzip
     OptFlatten
     OptTranspose
-    ResMap
-    ResMapErr
-    ResContext
-    ResWithContext
-    ResAndThen
-    ResOrElse
-    ResInspect
-    ResInspectErr
-    ResOk
-    ResErr
     ResTranspose
     TaskJoinCleanup
     ListSequence
