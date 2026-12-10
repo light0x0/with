@@ -145,17 +145,9 @@ impl[T] List[T]:
 
 /// `it.shuffled()`: the elements as a List, uniformly shuffled using
 /// std.random (call `std.random.seed(value)` for a reproducible order).
-pub fn iter_shuffled[T, I: Iter[T]](iter: I) -> List[T]:
-    let out = iter_collect(iter)
-    out.shuffle()
-    out
-
-pub fn iter_shuffled_views[T, I: Iter[&T]](iter: I) -> List[T]:
-    let out = iter_collect_views(iter)
-    out.shuffle()
-    out
-
-pub fn list_shuffled_owned[T](xs: List[T]) -> List[T]:
-    xs.shuffle()
-    xs
+extend[T] Iter[T]:
+    pub move fn shuffled() -> List[Materialized[T]]:
+        let out = self.collect[List]()
+        out.shuffle()
+        out
 

@@ -393,16 +393,20 @@ fn ret_sha256_files_manifest(ctx: &ActionCtx, label: &str, files: &List[str]) ->
     var batch_names: List[str] = List.new()
     var batch_index = 0
     let root = ctx.project_info().project_root()
+    let sha_tool = ret_sha256_tool(root)
+    var batch_chars = sha_tool.len()
     for i in 0..files.len():
         let file = files[i]
-        batch.push(ret_abs(root, file))
+        let abs = ret_abs(root, file)
+        batch_chars = batch_chars + abs.len() + 3
+        batch.push(abs)
         batch_names.push(retention_owned_text(file))
         let last = i + 1 == files.len()
-        // argv is capped at 255 entries by the runtime spawn path — stay under
-        // it (tool + slack) while keeping spawns rare.
-        if batch.len() >= 250 or last:
+        // argv is capped at 255 entries by the runtime spawn path, and Windows
+        // caps CreateProcessW command lines at 32767 chars (portable-limits).
+        if batch.len() >= 250 or batch_chars >= 20000 or last:
             let args: List[str] = List.new()
-            args.push(ret_sha256_tool(root))
+            args.push(retention_owned_text(sha_tool))
             for bi in 0..batch.len():
                 args.push(retention_owned_text(batch[bi]))
             let lines = ret_run_lines(ctx, label ++ "-" ++ f"{batch_index}" ++ "-sha256", args, 120000)
@@ -418,6 +422,7 @@ fn ret_sha256_files_manifest(ctx: &ActionCtx, label: &str, files: &List[str]) ->
                 out.push_str("\n")
             batch = List.new()
             batch_names = List.new()
+            batch_chars = sha_tool.len()
             batch_index = batch_index + 1
     out.to_str()
 
@@ -500,12 +505,80 @@ fn ret_test_green_fingerprint(ctx: &ActionCtx) -> str:
     if combined.len() == 0: return ""
     ret_sha256_text(ctx, "test-green-inputs", combined)
 
-fn ret_git_commit(ctx: &ActionCtx) -> str:
-    let args: List[str] = List.new()
-    args.push("git")
-    args.push("rev-parse")
-    args.push("HEAD")
+fn ret_resolve_git_dirs(ctx: &ActionCtx) -> List[str]:
+    let fs = ctx.fs()
+    let root = ctx.project_info().project_root()
+    var git_dir = ""
+    if fs.exists(".git/HEAD"):
+        git_dir = ret_abs(root, ".git")
+    else if fs.exists(".git"):
+        let line = ret_first_line(fs.read_text(".git"))
+        if line.starts_with("gitdir: "):
+            let raw = ret_trim(line.slice(8, line.len()))
+            git_dir = ret_abs(root, raw)
+    if git_dir.len() == 0 or not fs.host_exists(ret_join(git_dir, "HEAD")):
+        return []
+    var common_dir = retention_owned_text(git_dir)
+    let commondir_path = ret_join(git_dir, "commondir")
+    if fs.host_exists(commondir_path):
+        let rel = ret_first_line(fs.host_read_text(commondir_path))
+        if rel.len() > 0:
+            common_dir = ret_abs(git_dir, rel)
+    [git_dir, common_dir]
+
+fn ret_read_git_head(ctx: &ActionCtx) -> str:
+    let dirs = ret_resolve_git_dirs(ctx)
+    if dirs.len() < 2: return ""
+    let fs = ctx.fs()
+    let git_dir = dirs[0]
+    let common_dir = dirs[1]
+    let head = ret_first_line(fs.host_read_text(ret_join(git_dir, "HEAD")))
+    if head.len() == 0: return ""
+    if head.starts_with("ref: "):
+        let ref_path = head.slice(5, head.len())
+        let local_ref = ret_join(git_dir, ref_path)
+        if fs.host_exists(local_ref):
+            let loose = ret_first_line(fs.host_read_text(local_ref))
+            if loose.len() >= 40: return loose.slice(0, 40)
+        let common_ref = ret_join(common_dir, ref_path)
+        if fs.host_exists(common_ref):
+            let loose = ret_first_line(fs.host_read_text(common_ref))
+            if loose.len() >= 40: return loose.slice(0, 40)
+        let packed = ret_join(common_dir, "packed-refs")
+        if fs.host_exists(packed):
+            for line in ret_split_lines(fs.host_read_text(packed)):
+                if line.len() > 41 and line[0] != 35 and line.slice(41, line.len()) == ref_path:
+                    return line.slice(0, 40)
+        return ""
+    if head.len() >= 40: head.slice(0, 40) else: ""
+
+pub fn ret_git_commit(ctx: &ActionCtx) -> str:
+    let direct = ret_read_git_head(ctx)
+    if direct.len() >= 40: return direct
+    let args = ["git", "rev-parse", "HEAD"]
     ret_run_first_line(ctx, "git-head", args, 30000)
+
+fn ret_git_available(ctx: &ActionCtx) -> bool:
+    let fs = ctx.fs()
+    let root = ctx.project_info().project_root()
+    let dir = ret_join("out/command", ctx.target_name())
+    if fs.mkdir_all(dir) != 0: return false
+    let args = ["git", "--version"]
+    let probe = ctx.process_runner().run_capture(args, ret_abs(root, ret_join(dir, "git-version.stdout")), ret_abs(root, ret_join(dir, "git-version.stderr")), 30000)
+    probe.rc == 0
+
+fn ret_run_git_read(ctx: &ActionCtx, label: &str, sub_args: &List[str]) -> str:
+    let fs = ctx.fs()
+    let root = ctx.project_info().project_root()
+    let dir = ret_join("out/command", ctx.target_name())
+    if fs.mkdir_all(dir) != 0: return ""
+    let driver = compiler_resolve_command_file(ctx, dir, compiler_resolve_seed(ctx))
+    if driver.len() == 0: return ""
+    let args = [driver, "run", ret_abs(root, "tools/git_read.with")]
+    for a in sub_args: args.push(retention_owned_text(a))
+    let result = ctx.process_runner().run_capture_cwd(args, ret_abs(root, ret_join(dir, label ++ ".stdout")), ret_abs(root, ret_join(dir, label ++ ".stderr")), 120000, root)
+    if result.rc != 0: return ""
+    ret_first_line(result.stdout)
 
 // ── green evidence is keyed on what was tested (Eric, 2026-09-20) ───────────
 // The compiler binary names a commit (its version ends in -g<hash>) and its
@@ -537,13 +610,16 @@ fn ret_status_is_not_input(status_line: &str) -> bool:
 
 /// Every build input is as committed, and nothing untracked could be one.
 fn ret_worktree_is_clean(ctx: &ActionCtx) -> bool:
-    let args: List[str] = List.new()
-    args.push("git")
-    args.push("status")
-    args.push("--porcelain")
-    let lines = ret_run_lines(ctx, "git-status", args, 60000)
-    for i in 0..lines.len():
-        let line = lines[i]
+    let fs = ctx.fs()
+    let root = ctx.project_info().project_root()
+    let dir = ret_join("out/command", ctx.target_name())
+    if fs.mkdir_all(dir) != 0: return false
+    let args = ["git", "status", "--porcelain"]
+    let result = ctx.process_runner().run_capture(args, ret_abs(root, ret_join(dir, "git-status.stdout")), ret_abs(root, ret_join(dir, "git-status.stderr")), 60000)
+    if result.rc != 0:
+        if ret_git_available(ctx): return false
+        return ret_run_git_read(ctx, "git-read-clean", ["is-clean"]) == "clean"
+    for line in ret_split_lines(result.stdout):
         if line.len() == 0: continue
         if ret_status_is_not_input(line): continue
         return false
@@ -587,25 +663,21 @@ fn ret_run_all(ctx: &ActionCtx, label: &str, args: &List[str], timeout_ms: i32) 
     result.stdout.clone()
 
 pub fn ret_source_identity(ctx: &ActionCtx, driver_sha: &str) -> str:
-    if driver_sha.len() != 64 or not ret_worktree_is_clean(ctx): return ""
-    let top_args: List[str] = List.new()
-    top_args.push("git")
-    top_args.push("ls-tree")
-    top_args.push("HEAD")
+    if driver_sha.len() != 64: return ""
+    if not ret_git_available(ctx):
+        // #1915: compute the exact D49/D50 source identity directly from .git
+        // without spawning a host `git` binary. Returns "" on dirty/missing .git.
+        return ret_run_git_read(ctx, "git-read-identity", ["source-identity", retention_owned_text(driver_sha)])
+    if not ret_worktree_is_clean(ctx): return ""
+    let top_args = ["git", "ls-tree", "HEAD"]
     let top_level = ret_run_all(ctx, "git-ls-tree", top_args, 30000)
     if top_level.len() == 0: return ""
-    let bench_args: List[str] = List.new()
-    bench_args.push("git")
-    bench_args.push("ls-tree")
-    bench_args.push("HEAD:benchmarks")
+    let bench_args = ["git", "ls-tree", "HEAD:benchmarks"]
     let bench_level = ret_run_all(ctx, "git-ls-tree-benchmarks", bench_args, 30000)
     if top_level.contains("\tbenchmarks\n") and bench_level.len() == 0: return ""
     let listing = ret_join(ret_join("out/command", ctx.target_name()), "green-inputs.txt")
     if ctx.fs().write_text(listing, ret_green_identity_inputs(top_level, bench_level)) != 0: return ""
-    let hash_args: List[str] = List.new()
-    hash_args.push("git")
-    hash_args.push("hash-object")
-    hash_args.push(listing)
+    let hash_args = ["git", "hash-object", listing]
     let tree = ret_run_first_line(ctx, "git-hash-object", hash_args, 30000)
     if tree.len() < 40: return ""
     tree ++ "-" ++ driver_sha ++ "-" ++ os() ++ "_" ++ arch()
@@ -708,21 +780,19 @@ fn ret_seed_asset_arg(ctx: &ActionCtx) -> str:
     let args = ctx.args()
     if args.len() > 0: args[0].clone() else: ""
 
-/// The pinned digest for `asset` when the driving compiler is that seed;
-/// "" after a diagnostic naming the driver, its digest and the fix.
-fn ret_require_pinned_driver(ctx: &ActionCtx, asset: &str) -> str:
+/// The pinned digest for the bootstrap seed when the driving compiler is that
+/// seed; "" after a diagnostic naming the driver, its digest and the fix.
+fn ret_require_pinned_driver(ctx: &ActionCtx, _asset: &str) -> str:
     let fs = ctx.fs()
-    let lock = seed_lock_read(fs)
-    if lock.len() == 0:
-        ret_fail(ctx, "seed.lock is missing: the tree has no pinned seed")
+    let prov = bootstrap_provenance_read(fs)
+    let verify_err = bootstrap_verify_artifacts(fs, prov)
+    if verify_err.len() > 0:
+        ret_fail(ctx, verify_err)
         return ""
-    if asset.len() == 0:
-        ret_fail(ctx, "no host seed asset (release_asset_for_host) for " ++ os() ++ "/" ++ arch())
-        return ""
-    let expected = seed_lock_value(lock, asset)
-    let version = seed_lock_version_for(lock, asset)
+    let version = bootstrap_short_key(prov)
+    let expected = bootstrap_cached_seed_sha256(fs)
     if version.len() == 0 or expected.len() != 64:
-        ret_fail(ctx, "seed.lock has no version or no 64-hex digest for " ++ asset)
+        ret_fail(ctx, ret_pinned_driver_fix("no cached bootstrap seed digest found for " ++ version))
         return ""
     let capture_dir = ret_join("out/command", ctx.target_name())
     if fs.mkdir_all(capture_dir) != 0:
@@ -735,14 +805,14 @@ fn ret_require_pinned_driver(ctx: &ActionCtx, asset: &str) -> str:
         ret_fail(ctx, "could not hash the driving compiler: " ++ driver)
         return ""
     if actual != expected:
-        ret_fail(ctx, ret_pinned_driver_fix("the driving compiler " ++ driver ++ " (sha256 " ++ actual ++ ") is not the pinned seed " ++ version ++ " (" ++ expected ++ ")"))
+        ret_fail(ctx, ret_pinned_driver_fix("the driving compiler " ++ driver ++ " (sha256 " ++ actual ++ ") is not the bootstrap seed " ++ version ++ " (" ++ expected ++ ")"))
         return ""
     if ret_driver_ancestry_verdict(ctx, expected, version) != 0:
         return ""
     expected
 
 fn ret_pinned_driver_fix(problem: &str) -> str:
-    problem ++ "; the battery is driven by the pinned seed, as CI is: `with build :seed` (once per seed.lock bump), then `WITH=$PWD/src/main src/main build :test`"
+    problem ++ "; the battery is driven by the bootstrap seed from bootstrap/with1.wasm, as CI is: `with build :seed` (once per bootstrap/ update), then `WITH=$PWD/src/main src/main build :test`"
 
 /// Linux: this action's ancestors from the kernel's own records, hashed by
 /// the build's own tool (`with-sha256 --ancestors`), with no host command: a
@@ -805,18 +875,18 @@ fn ret_driver_ancestry_verdict(ctx: &ActionCtx, expected: &str, version: &str) -
     for i in 0..seen.len(): message = message ++ "\n  " ++ seen[i]
     ret_fail(ctx, ret_pinned_driver_fix(message))
 
-/// `with build :seed-driver` (arg: host seed asset). Fails fast, first in
-/// `:test`, when the driver is not the pinned seed or a workflow pin
-/// disagrees with seed.lock.
+/// `with build :seed-driver`. Fails fast, first in `:test`, when the driver is
+/// not the bootstrap seed from `bootstrap/with1.wasm`, when a workflow still
+/// carries a retired `seed.lock` pin, or when a workflow SDK pin disagrees
+/// with `sdk.lock`.
 pub fn run_seed_driver_action(ctx: ActionCtx) -> i32:
     let asset = ret_seed_asset_arg(ctx)
     let expected = ret_require_pinned_driver(ctx, asset)
     if expected.len() == 0:
         return 1
-    let lock = seed_lock_read(ctx.fs())
-    let drift = seed_lock_workflow_drift(ctx.fs(), lock)
+    let drift = bootstrap_workflow_retired_pin_drift(ctx.fs())
     if drift.len() > 0:
-        var message = "these workflow seed pins disagree with seed.lock (" ++ seed_lock_version_for(lock, asset) ++ "); `with run tools/bump_seed_pins.with` rewrites them:"
+        var message = "these workflows still carry retired seed.lock pins (D270 Condition 6; use ./.github/actions/bootstrap-seed):"
         for i in 0..drift.len(): message = message ++ "\n  " ++ drift[i]
         return ret_fail(ctx, message)
     let sdk_drift = sdk_lock_workflow_drift(ctx.fs(), sdk_lock_read(ctx.fs()))
@@ -824,7 +894,8 @@ pub fn run_seed_driver_action(ctx: ActionCtx) -> i32:
         var message = "these workflow LLVM SDK pins disagree with sdk.lock (#1826):"
         for i in 0..sdk_drift.len(): message = message ++ "\n  " ++ sdk_drift[i]
         return ret_fail(ctx, message)
-    print("[seed-driver] the driver is the pinned seed " ++ seed_lock_version_for(lock, asset) ++ "; workflow pins agree with seed.lock and sdk.lock")
+    let short_key = bootstrap_short_key(bootstrap_provenance_read(ctx.fs()))
+    print("[seed-driver] the driver is the bootstrap seed " ++ short_key ++ "; bootstrap artifacts and workflow sdk.lock pins agree")
     ret_write_output_stamp(ctx)
 
 pub fn run_test_green_action(ctx: ActionCtx) -> i32:
@@ -852,7 +923,7 @@ pub fn run_test_green_action(ctx: ActionCtx) -> i32:
         "  \"host\": \"" ++ ret_json_escape(os() ++ "/" ++ arch()) ++ "\",\n" ++
         "  \"compiler_sha256\": \"" ++ ret_json_escape(compiler_sha) ++ "\",\n" ++
         "  \"driver_sha256\": \"" ++ ret_json_escape(driver_sha) ++ "\",\n" ++
-        "  \"seed_lock_version\": \"" ++ ret_json_escape(seed_lock_version_for(seed_lock_read(fs), asset)) ++ "\",\n" ++
+        "  \"seed_lock_version\": \"" ++ ret_json_escape(bootstrap_short_key(bootstrap_provenance_read(fs))) ++ "\",\n" ++
         "  \"test_inputs_fingerprint\": \"" ++ ret_json_escape(fingerprint) ++ "\"\n" ++
         "}\n"
     if fs.write_text("out/.build-state/test-green.json", manifest) != 0:
@@ -879,8 +950,11 @@ fn ret_require_test_green(ctx: &ActionCtx, compiler_sha: &str, driver_sha: &str)
     0
 
 /// `fixpoint-compare`: the unit digests of stage1's compile of the compiler
-/// (inputs[0]) equal those of stage2's (inputs[1]). A difference names every
-/// unit that differs: nondeterminism, or a miscompile by one generation.
+/// (inputs[0]) equal those of stage2's (inputs[1]), AND every separately
+/// compiled compiler layer's `{.o, .wi, .manifest}` matches byte-for-byte
+/// between stage2 (`left-dir=`) and stage3 (`right-dir=`). A difference names
+/// the exact layer and file (or root unit): nondeterminism, or a miscompile by
+/// one generation.
 pub fn run_fixpoint_compare_units_action(ctx: ActionCtx) -> i32:
     let fs = ctx.fs()
     let inputs = ctx.inputs()
@@ -901,7 +975,51 @@ pub fn run_fixpoint_compare_units_action(ctx: ActionCtx) -> i32:
         units = units + 1
         if a != b: differing = differing ++ "\n  stage2: " ++ (if a.len() > 0: a else: "(no such unit)") ++ "\n  stage3: " ++ (if b.len() > 0: b else: "(no such unit)")
     if differing.len() > 0:
-        return ret_fail(ctx, "FIXPOINT FAILED: stage2 and stage3 disagree on these units of the compiler" ++ differing ++ "\nrun `with build :fixpoint-diff` for the root module, or rebuild with WITH_KEEP_UNIT_OBJECTS=1 to keep the unit objects")
+        return ret_fail(ctx, "FIXPOINT FAILED: stage2 and stage3 disagree on these root units of the compiler" ++ differing ++ "\nrun `with build :fixpoint-diff` for the root module, or rebuild with WITH_KEEP_UNIT_OBJECTS=1 to keep the unit objects")
+    let args = ctx.args()
+    var left_dir = ""
+    var right_dir = ""
+    let layers = []
+    for arg in args:
+        if arg.starts_with("left-dir="):
+            left_dir = arg.slice(9, arg.len())
+        else if arg.starts_with("right-dir="):
+            right_dir = arg.slice(10, arg.len())
+        else if arg.starts_with("layer="):
+            layers.push(arg.slice(6, arg.len()))
+    if layers.len() > 0:
+        if left_dir.len() == 0 or right_dir.len() == 0:
+            return ret_fail(ctx, "layer fixpoint check requires left-dir= and right-dir= arguments")
+        let kinds = ["o", "wi", "manifest"]
+        let left_files = []
+        let right_files = []
+        let labels = []
+        for lname in layers:
+            for k in kinds:
+                let rel = lname ++ "/" ++ lname ++ "." ++ k
+                let lp = ret_join(left_dir, rel)
+                let rp = ret_join(right_dir, rel)
+                if not fs.exists(lp):
+                    return ret_fail(ctx, "FIXPOINT FAILED: missing stage2 layer artifact " ++ lp)
+                if not fs.exists(rp):
+                    return ret_fail(ctx, "FIXPOINT FAILED: missing stage3 layer artifact " ++ rp)
+                left_files.push(lp)
+                right_files.push(rp)
+                labels.push("layer '" ++ lname ++ "' (" ++ lname ++ "." ++ k ++ ")")
+        let left_shas = ret_sha256_hex_list(ctx, "fixpoint-layers-stage2", &left_files)
+        let right_shas = ret_sha256_hex_list(ctx, "fixpoint-layers-stage3", &right_files)
+        if left_shas.len() != left_files.len() or right_shas.len() != right_files.len():
+            return ret_fail(ctx, "could not hash compiler layer artifacts for fixpoint comparison")
+        var layer_diffs = ""
+        var fi: i64 = 0
+        for label in labels:
+            if left_shas[fi] != right_shas[fi]:
+                layer_diffs = layer_diffs ++ "\n  " ++ label ++ ": stage2=" ++ left_shas[fi] ++ " stage3=" ++ right_shas[fi] ++ " (" ++ left_files[fi] ++ " vs " ++ right_files[fi] ++ ")"
+            fi = fi + 1
+        if layer_diffs.len() > 0:
+            return ret_fail(ctx, "FIXPOINT FAILED: stage2 and stage3 disagree on these compiler layer artifacts:" ++ layer_diffs)
+        print(f"[fixpoint] stage2 == stage3 over all {layers.len()} compiler layers ({labels.len()} artifacts) and {units} root unit(s)")
+        return ret_write_output_stamp(ctx)
     print(f"[fixpoint] stage2 == stage3 over all {units} units of the compiler")
     ret_write_output_stamp(ctx)
 
@@ -1032,8 +1150,8 @@ fn ret_green_by_identity(ctx: &ActionCtx) -> bool:
 /// `require-last-green` and `sources-green`.
 fn ret_green_commit(ctx: &ActionCtx, driver_sha: &str) -> str:
     let fs = ctx.fs()
-    // the chain is driven by a compiler seed.lock pins
-    if driver_sha.len() != 64 or not seed_lock_read(fs).contains(driver_sha): return ""
+    // the chain is driven by the bootstrap seed recorded for bootstrap/PROVENANCE.txt
+    if driver_sha.len() != 64 or bootstrap_cached_seed_sha256(fs) != driver_sha: return ""
     let identity = ret_source_identity(ctx, driver_sha)
     let line = ret_green_store_line(fs.host_read_text(ret_green_store_path()), identity)
     if line.len() == 0: return ""

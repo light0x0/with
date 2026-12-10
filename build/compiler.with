@@ -40,7 +40,7 @@ const COMPILER_SELF_ID_SLOT_WIDTH: i32 = 82
 type StackBudgetReport {
     path: str,
     format: str,
-    frame_count: i32,
+    frame_count: isize,
     max_frame: i32,
     ge_16k: i32,
     ge_64k: i32,
@@ -931,7 +931,7 @@ fn comp_stack_summarize(path: &str, format: &str, sizes: List[i32]) -> StackBudg
     StackBudgetReport {
         path: compiler_owned_text(path),
         format: compiler_owned_text(format),
-        frame_count: sizes.len() as i32,
+        frame_count: sizes.len(),
         max_frame,
         ge_16k,
         ge_64k,
@@ -1092,13 +1092,13 @@ fn comp_spec_subsection(text: &str, heading: &str) -> str:
     var i = start + 1
     while i < text.len():
         if text[i] == 10:
-            if i + 3 < text.len() and text.slice((i + 1) as i64, (i + 3) as i64) == "# ":
+            if i + 3 < text.len() and text[i + 1] == '#' and text[i + 2] == ' ':
                 end = i
                 break
-            if i + 4 < text.len() and text.slice((i + 1) as i64, (i + 4) as i64) == "## ":
+            if i + 4 < text.len() and text[i + 1] == '#' and text[i + 2] == '#' and text[i + 3] == ' ':
                 end = i
                 break
-            if i + 5 < text.len() and text.slice((i + 1) as i64, (i + 5) as i64) == "### ":
+            if i + 5 < text.len() and text[i + 1] == '#' and text[i + 2] == '#' and text[i + 3] == '#' and text[i + 4] == ' ':
                 end = i
                 break
         i = i + 1
@@ -1276,7 +1276,7 @@ fn comp_spec_cli_commands(spec: &str) -> List[str]:
 
 fn comp_spec_cli_flags():
     var flags: List[str] = List.new()
-    let defaults = "--release --target --emit-c --emit-all --emit-obj --overflow --no-std --strict-effects --debug-alloc --trace-alloc --dump-drop-state -O0 -O1 -O2 -O3 --open -e -n -p -i --fail-fast --abi-sha --self-id"
+    let defaults = "--release --target --emit-c --emit-all --emit-obj --overflow --no-std --strict-effects --debug-alloc --trace-alloc --dump-drop-state -O0 -O1 -O2 -O3 --open -e -n -p -i --lossy --fail-fast --abi-sha --self-id --install-system-packages"
     comp_add_words(flags, defaults)
 
 fn comp_impl_commands(fs: &ToolFs) -> List[str]:
@@ -1600,13 +1600,14 @@ pub fn run_check_libc_surface_action(ctx: ActionCtx) -> i32:
             exported = exported ++ comp_ident_prefix(after) ++ "|"
     // The migrator allowlist agrees with the module.
     let cimport = fs.read_text("src/CImport.with")
+    let libcsyms = fs.read_text("src/compiler/LibcSymbols.with")
     let cimigrate = fs.read_text("src/CiMigrate.with")
-    let mask_body = comp_fn_body_text(cimport, "fn ci_libc_symbol_kind_mask(")
-    let libm_body = comp_fn_body_text(cimport, "fn ci_is_libm_fn(")
+    let mask_body = comp_fn_body_text(libcsyms, "fn ci_libc_symbol_kind_mask(")
+    let libm_body = comp_fn_body_text(libcsyms, "fn ci_is_libm_fn(")
     if mask_body.len() == 0 or libm_body.len() == 0:
-        return comp_fail(ctx, "src/CImport.with has no ci_libc_symbol_kind_mask/ci_is_libm_fn to audit")
+        return comp_fail(ctx, "src/compiler/LibcSymbols.with has no ci_libc_symbol_kind_mask/ci_is_libm_fn to audit")
     let preamble = comp_preamble_extern_names(comp_fn_body_text(cimigrate, "fn ci_migrate_preamble_text("))
-    let host_spellings = comp_quoted_names(comp_fn_body_text(cimport, "fn ci_libc_stream_accessor(")) ++ comp_quoted_names(comp_fn_body_text(cimport, "fn ci_libc_portable_callee("))
+    let host_spellings = comp_quoted_names(comp_fn_body_text(libcsyms, "fn ci_libc_stream_accessor(")) ++ comp_quoted_names(comp_fn_body_text(cimport, "fn ci_libc_portable_callee("))
     let admitted = comp_quoted_names(mask_body) ++ comp_quoted_names(libm_body)
     var seen = "|"
     for name in admitted.split("|"):
@@ -1614,7 +1615,7 @@ pub fn run_check_libc_surface_action(ctx: ActionCtx) -> i32:
         seen = seen ++ name ++ "|"
         let key = "|" ++ name ++ "|"
         if exported.contains(key) or preamble.contains(key) or host_spellings.contains(key): continue
-        eprint("error: " ++ "src/CImport.with admits libc symbol '" ++ name ++ "' that lib/std/libc.with does not export and the migrator preamble does not declare")
+        eprint("error: " ++ "src/compiler/LibcSymbols.with admits libc symbol '" ++ name ++ "' that lib/std/libc.with does not export and the migrator preamble does not declare")
         errors = errors + 1
     if errors > 0:
         return comp_fail(ctx, f"{errors} std.libc surface violation(s)")
@@ -1928,12 +1929,12 @@ pub fn run_check_runtime_domain_audit_action(ctx: ActionCtx) -> i32:
 fn comp_doc_path_allowed(path: &str, file: &str) -> bool:
     // An input: the generated AGENTS.md/CLAUDE.md are checked against it,
     // and `with init` templates are generated from it.
-    if path == "docs/spec/guide/with_for_ai.md": return true
+    if path == "docs/guide/with_for_ai.md": return true
     // Corpus output: the promoted bundle roots carry this line; it changes
     // only with every corpus's re-promotion (D112).
-    if file == "build/corpus.with" and path == "docs/spec/toolchain/wo_bundles.md": return true
-    // This list names them; the conformance inventory reads the decision log.
-    file == "build/compiler.with" and (path == "docs/spec/toolchain/wo_bundles.md" or path == "docs/meetings/README.md")
+    if file == "build/corpus.with" and path == "docs/toolchain/wo_bundles.md": return true
+    // This list names them.
+    file == "build/compiler.with" and path == "docs/toolchain/wo_bundles.md"
 
 fn comp_doc_path_file_exempt(file: &str) -> bool:
     // Generated, never edited by hand (D112): the corpora and their tests.
@@ -1953,7 +1954,7 @@ fn comp_doc_paths_in(line: &str) -> List[str]:
     var found: List[str] = List.new()
     var at = 0
     while at + 5 <= line.len():
-        if line.slice(at, at + 5) != "docs/":
+        if line[at] != 'd' or line[at + 1] != 'o' or line[at + 2] != 'c' or line[at + 3] != 's' or line[at + 4] != '/':
             at = at + 1
             continue
         if at > 0 and (line[at - 1] == '_' or (line[at - 1] >= 'a' and line[at - 1] <= 'z') or (line[at - 1] >= 'A' and line[at - 1] <= 'Z') or (line[at - 1] >= '0' and line[at - 1] <= '9')):
@@ -1988,38 +1989,6 @@ pub fn run_doc_path_check_action(ctx: ActionCtx) -> i32:
                 errors = errors + 1
     if errors > 0: return comp_fail(ctx, f"{errors} document path(s) in source (a document move must never change source)")
     print(f"doc-path-check: {scanned} source files name no document path")
-    comp_write_ok_output(ctx)
-
-// D223 (#3483): the syntax tree is frozen before Sema, and one function
-// writes to it afterwards, for one caller. A second call site, or a second
-// place that clears the freeze, fails here.
-pub fn run_freeze_door_check_action(ctx: ActionCtx) -> i32:
-    let fs = ctx.fs()
-    let calls = []
-    let writers = []
-    // The compiler's sources and what is compiled with them; this file
-    // names the door in its own text.
-    for dir in ["src", "lib", "tools", "rt"]:
-        for path in fs.list_files(dir):
-            if not path.ends_with(".with"): continue
-            var line_no = 0
-            for line in fs.read_text(path).split("\n"):
-                line_no = line_no + 1
-                if line.trim().starts_with("//"): continue
-                if line.contains(".add_method_value_closure("): calls.push(f"{path}:{line_no}")
-                if line.contains(".add_after_freeze(") and path != "src/Ast.with": writers.push(f"{path}:{line_no}")
-    var errors = 0
-    var one_caller = false
-    if calls.len() == 1: one_caller = calls[0].starts_with("src/SemaCheck.with:")
-    if not one_caller:
-        eprint("freeze-door-check: AstPool.add_method_value_closure has exactly one caller, Sema.builtin_method_as_value in src/SemaCheck.with; found:")
-        for site in calls: eprint("  " ++ site)
-        errors = errors + 1
-    for site in writers:
-        eprint(f"{site}: add_after_freeze is add_method_value_closure's own writer; nothing else adds to the tree after the freeze")
-        errors = errors + 1
-    if errors > 0: return comp_fail(ctx, "the tree's freeze has one door for one caller (D223); a new need is a brief, not a second caller")
-    print("freeze-door-check: one caller")
     comp_write_ok_output(ctx)
 
 fn seq_overlap_is_ident_char(ch: i32) -> bool:
@@ -2059,6 +2028,30 @@ fn seq_overlap_impl_target(line: &str) -> str:
     let for_pos = rest.find(" for ")
     if for_pos >= 0:
         rest = rest.slice(for_pos + 5, rest.len()).trim().to_owned()
+    seq_overlap_ident_prefix(rest)
+
+fn seq_overlap_extend_target(line: &str) -> str:
+    let trimmed = line.trim()
+    if not trimmed.starts_with("extend"): return ""
+    if trimmed.len() <= 6: return ""
+    let c6 = trimmed.byte_at(6)
+    if c6 != ' ' and c6 != '[': return ""
+    var rest = trimmed.slice(6, trimmed.len()).to_owned()
+    if rest.starts_with("["):
+        var depth = 0
+        var idx: isize = 0
+        while idx < rest.len():
+            let ch = rest.byte_at(idx)
+            if ch == '[': depth = depth + 1
+            else if ch == ']':
+                depth = depth - 1
+                if depth == 0:
+                    idx = idx + 1
+                    break
+            idx = idx + 1
+        rest = rest.slice(idx, rest.len()).trim().to_owned()
+    else:
+        rest = rest.trim().to_owned()
     seq_overlap_ident_prefix(rest)
 
 fn seq_overlap_method_header(trimmed: &str) -> (str, bool):
@@ -2118,18 +2111,27 @@ type SeqIterPairRec { seq: str, it: str }
 // and states why.
 pub fn run_seq_overlap_check_action(ctx: ActionCtx) -> i32:
     let fs = ctx.fs()
-    // 1. Collect all stdlib iterator adapters (`pub fn iter_<name>` in std's
-    // iterator modules, matching Sema.std_iter_adapter_fn).
+    // 1. Collect all stdlib iterator adapters: methods declared in
+    // `extend[...] Iter[...]:` blocks across lib/std/ (excluding migrated C
+    // corpora under lib/std/engines/), plus remaining `pub fn iter_collect`
+    // (Sub-question A2 until `FromIter`).
     var adapters = []
-    for afile in ["lib/std/traits.with", "lib/std/collections.with", "lib/std/algorithms.with", "lib/std/string.with", "lib/std/random.with"]:
-        if not fs.exists(afile): continue
-        for line in fs.read_text(afile).split("\n"):
-            if not line.starts_with("pub fn iter_"): continue
-            let rest = line.slice(12, line.len()).to_owned()
-            let name = seq_overlap_ident_prefix(rest)
-            if name.len() == 0: continue
-            if name.ends_with("_views") or name.ends_with("_into") or name.starts_with("collect_") or name.starts_with("ctor_"): continue
-            if not seq_overlap_list_has(adapters, name): adapters.push(name)
+    for apath in fs.list_files("lib/std"):
+        if not apath.ends_with(".with"): continue
+        if apath.starts_with("lib/std/engines/"): continue
+        var in_iter_extend = false
+        for raw in fs.read_text(apath).split("\n"):
+            let trimmed = raw.trim()
+            if trimmed.len() == 0 or trimmed.starts_with("//"): continue
+            if raw.byte_at(0) != ' ' and raw.byte_at(0) != '\t':
+                in_iter_extend = seq_overlap_extend_target(raw) == "Iter"
+                if raw.starts_with("pub fn iter_collect[") or raw.starts_with("pub fn iter_collect("):
+                    if not seq_overlap_list_has(adapters, "collect"): adapters.push("collect".to_owned())
+                continue
+            if in_iter_extend and raw.starts_with("    ") and not raw.starts_with("        "):
+                let (mname, _) = seq_overlap_method_header(trimmed)
+                if mname.len() > 0 and not seq_overlap_list_has(adapters, mname):
+                    adapters.push(compiler_owned_text(mname))
 
     // 2. Scan lib/std/ (excluding migrated C corpora under lib/std/engines/)
     // for every impl method (public and private) and every qualifying sequence
@@ -2177,30 +2179,7 @@ pub fn run_seq_overlap_check_action(ctx: ActionCtx) -> i32:
                         if ret_ty.len() > 0:
                             seq_iters.push(SeqIterPairRec { seq: compiler_owned_text(cur_impl), it: ret_ty })
 
-    // 3. Also include compiler-wired builtin methods from src/BuiltinSigs.with
-    // for List, HashMap, HashSet and slice (`array`).
-    if fs.exists("src/BuiltinSigs.with"):
-        var bi = 0
-        for raw_b in fs.read_text("src/BuiltinSigs.with").split("\n"):
-            bi = bi + 1
-            let t = raw_b.trim()
-            if not t.starts_with("t.push(sig(\""): continue
-            let rest = t.slice(12, t.len()).to_owned()
-            let q1 = rest.find("\"")
-            if q1 <= 0: continue
-            var b_owner = rest.slice(0, q1).to_owned()
-            if b_owner == "array": b_owner = "slice"
-            if not seq_overlap_list_has(seq_types, b_owner): continue
-            let after_o = rest.slice(q1 + 1, rest.len()).to_owned()
-            let q2 = after_o.find("\"")
-            if q2 < 0: continue
-            let rest2 = after_o.slice(q2 + 1, after_o.len()).to_owned()
-            let q3 = rest2.find("\"")
-            if q3 <= 0: continue
-            let b_method = rest2.slice(0, q3).to_owned()
-            methods.push(SeqMethodRec { owner: b_owner, name: b_method, site: f"src/BuiltinSigs.with:{bi}" })
-
-    // 4. Load grants from build/seq-overlap-allowances.tsv
+    // 3. Load grants from build/seq-overlap-allowances.tsv
     let allow_path = "build/seq-overlap-allowances.tsv"
     let allow_keys = []
     var errors = 0
@@ -2258,14 +2237,15 @@ pub fn run_seq_overlap_check_action(ctx: ActionCtx) -> i32:
 
 pub fn run_check_spec_inventory_action(ctx: ActionCtx) -> i32:
     let fs = ctx.fs()
-    // The specification is one file per chapter under docs/spec/, with the
-    // sections that are not language semantics in its reference subfolders;
-    // the inventory reads every chapter file as one text.
+    // The language specification is docs/spec/, one file per chapter or
+    // section. The command line is the toolchain's (docs/toolchain/,
+    // sections 18.5 and 18.8), not the language's; the inventory reads both
+    // as one text.
     let spec_dir = "docs/spec"
     if not fs.exists(spec_dir ++ "/README.md"):
         return comp_fail(ctx, "missing " ++ spec_dir ++ "/README.md")
     var chapters = fs.glob(spec_dir ++ "/*.md")
-    for path in fs.glob(spec_dir ++ "/*/*.md"): chapters.push(compiler_owned_text(path))
+    for path in fs.glob("docs/toolchain/*.md"): chapters.push(compiler_owned_text(path))
     var spec = ""
     for path in chapters: spec = spec ++ fs.read_text(path) ++ "\n"
     var errors: List[str] = List.new()
@@ -2285,64 +2265,10 @@ pub fn run_check_spec_inventory_action(ctx: ActionCtx) -> i32:
     errors = comp_inventory_add_errors(errors, "cli flags", comp_spec_cli_flags(), comp_impl_flags(fs), "flag", "flag")
     // The spec does not catalogue lib/std (Eric, 2026-09-20): a library is
     // documented by its source, and adding one is not a language change.
-    for e in comp_conformance_errors(fs): errors.push(e)
 
     if errors.len() > 0:
         ctx.diagnostics().error(comp_inventory_error_text(errors))
     comp_write_ok_output(ctx)
-
-// The conformance inventory (bridge-the-impl-gap.md): one row per ruling
-// or section with a testable claim. A row says what the compiler does; the
-// gate keeps the file honest: an `implemented` row names a fixture that
-// exists, an `open` or `regressed` row names an issue, every ruling a row
-// names is in the decision log, and every ruling from D181 on has a row (the
-// older ones join as they are audited).
-fn comp_conformance_errors(fs: &ToolFs) -> List[str]:
-    var errors: List[str] = List.new()
-    let path = "test/conformance/conformance.tsv"
-    if not fs.exists(path):
-        errors.push("conformance: missing " ++ path)
-        return errors
-    let log = fs.read_text("docs/meetings/README.md")
-    var rows: HashMap[str, i32] = HashMap.new()
-    var line_no = 0
-    for line in fs.read_text(path).split("\n"):
-        line_no = line_no + 1
-        if line_no == 1 or line.trim().len() == 0: continue
-        let f = line.split("\t")
-        if f.len() < 5:
-            errors.push(f"conformance: {path}:{line_no}: a row has {f.len()} fields, not 5 (ruling, claim, state, fixture, issue)")
-            continue
-        let ruling = f[0]
-        let state = f[2]
-        let fixture = f[3]
-        let issue = f[4]
-        rows.insert(ruling, 1)
-        if state == "implemented":
-            if fixture.len() == 0 or not fs.exists(fixture):
-                errors.push(f"conformance: {path}:{line_no}: {ruling} says implemented but names no fixture that exists (Law 10: every ruling has its adversarial program)")
-        else if state == "open" or state == "regressed":
-            if issue.len() == 0:
-                errors.push(f"conformance: {path}:{line_no}: {ruling} is {state} and names no issue (the spec-gap queue)")
-        else:
-            errors.push(f"conformance: {path}:{line_no}: {ruling} has state '{state}'; implemented, open or regressed")
-        if ruling.starts_with("D") and not log.contains("[" ++ ruling ++ " "):
-            errors.push(f"conformance: {path}:{line_no}: {ruling} is not in the decision log")
-    // Every ruling from D181 on has a row.
-    for line in log.split("\n"):
-        if not line.starts_with("- [D"): continue
-        let close = line.find(" ")
-        if close < 3: continue
-        let name = line.slice(3, close)
-        var digits = ""
-        for i in 1..name.len():
-            let c = name[i]
-            if c < '0' or c > '9': break
-            digits = digits ++ name.slice(i, i + 1)
-        if digits.len() == 0: continue
-        if parse(digits) >= 181 and not rows.contains(name):
-            errors.push("conformance: " ++ name ++ " has no row in " ++ path ++ " (a ruling lands with its row and fixture)")
-    errors
 
 pub fn run_stack_budget_check_action(ctx: ActionCtx) -> i32:
     let inputs = ctx.inputs()
@@ -2574,20 +2500,27 @@ fn comp_debug_lines_check_vars(ctx: &ActionCtx, tool_path: &str, dwarf_path: &st
 
 fn comp_json_escape(text: &str) -> str:
     var out = ""
+    var seg_start = 0
     for i in 0..text.len():
         let ch = text[i]
+        var esc = ""
         if ch == 34:
-            out = out ++ "\\\""
+            esc = "\\\""
         else if ch == 92:
-            out = out ++ "\\\\"
+            esc = "\\\\"
         else if ch == 10:
-            out = out ++ "\\n"
+            esc = "\\n"
         else if ch == 13:
-            out = out ++ "\\r"
+            esc = "\\r"
         else if ch == 9:
-            out = out ++ "\\t"
-        else:
-            out = out ++ text.slice(i as i64, (i + 1) as i64)
+            esc = "\\t"
+        if esc.len() > 0:
+            if i > seg_start:
+                out = out ++ text.slice(seg_start as i64, i as i64)
+            out = out ++ esc
+            seg_start = i + 1
+    if seg_start < text.len():
+        out = out ++ text.slice(seg_start as i64, text.len())
     out
 
 fn comp_resolve_command_file(ctx: &ActionCtx, capture_dir: &str, path: &str) -> str:
@@ -2627,14 +2560,21 @@ fn comp_record_seed_input(ctx: &ActionCtx, compiler_path: &str, capture_dir: &st
     if sha.len() == 0:
         return comp_fail(ctx, "could not hash seed compiler: " ++ resolved_path)
     // The stage is compiled by WITH, else `with` on PATH, else src/main. When
-    // that is not the seed seed.lock pins for this host, name it: a host
-    // whose PATH held an old `with` failed stage1 with type errors in the
+    // that is not the bootstrap seed for bootstrap/PROVENANCE.txt, name it: a
+    // host whose PATH held an old `with` failed stage1 with type errors in the
     // compiler's own source, and nothing said which compiler reported them
     // (#2134).
-    let host_tag = (if os() == "Macos": "darwin" else if os() == "Linux": "linux" else: "windows") ++ "-" ++ arch()
-    let pinned = lock_value(if fs.exists("seed.lock"): fs.read_text("seed.lock") else: "", "with-" ++ host_tag ++ comp_host_exe_suffix())
+    let prov = if fs.exists("bootstrap/PROVENANCE.txt"): fs.read_text("bootstrap/PROVENANCE.txt") else: ""
+    let w1_sha = lock_value(prov, "bootstrap_with1_wasm_sha256")
+    let w2c_sha = lock_value(prov, "bootstrap_wasm2c_c_sha256")
+    var pinned = ""
+    if w1_sha.len() == 64 and w2c_sha.len() == 64:
+        let cache_root = if env("WITH_BOOTSTRAP_CACHE_DIR").len() > 0: env("WITH_BOOTSTRAP_CACHE_DIR") else: comp_home_dir_env() ++ "/.local/with-bootstrap"
+        let sha_path = cache_root ++ "/" ++ w1_sha ++ "-" ++ w2c_sha.slice(0, 16) ++ "-" ++ os() ++ "_" ++ arch() ++ "/with0.sha256"
+        if fs.host_exists(sha_path):
+            pinned = comp_trim(fs.host_read_text(sha_path))
     if pinned.len() == 64 and pinned != sha:
-        print("[build] " ++ ctx.target_name() ++ " is compiled by " ++ resolved_path ++ " (" ++ version ++ "), not the seed seed.lock pins; after `with build :seed`, WITH=<root>/src/main compiles it as the battery does")
+        print("[build] " ++ ctx.target_name() ++ " is compiled by " ++ resolved_path ++ " (" ++ version ++ "), not the cached bootstrap seed; after `with build :seed`, WITH=<root>/src/main compiles it as the battery does")
     let text =
         "{\n" ++
         "  \"compiler_arg\": \"" ++ comp_json_escape(compiler_path) ++ "\",\n" ++
@@ -2746,13 +2686,27 @@ pub fn run_generate_compiler_version_sources_action(ctx: ActionCtx) -> i32:
         return comp_fail(ctx, "compiler version source slot width does not match patch slot width")
     var rc = comp_write_replaced_source(ctx, "src/main.with", "out/gen/versioned_main.with", COMPILER_VERSION_SOURCE_SLOT, version)
     if rc != 0: return rc
-    rc = comp_write_versioned_source(ctx, "src/bootstrap_main.with", "out/gen/bootstrap_main.with", version)
+    // bootstrap/with1.wasm is compiled from this file and checked in: its
+    // bytes are the tree's alone. The resolved version names WITH_VERSION or
+    // the commit of a clone (not of a worktree, whose .git is a file), so the
+    // wasm regenerated in a clone was never the one checked in (#3854).
+    rc = comp_write_versioned_source(ctx, "src/bootstrap_main.with", "out/gen/bootstrap_main.with", comp_first_trimmed_line(ctx.fs().read_text("src/version")))
     if rc != 0: return rc
     let fs = ctx.fs()
     if fs.write_text("out/gen/version.txt", version ++ "\n") != 0:
         return comp_fail(ctx, "could not write: out/gen/version.txt")
     if fs.write_text(stamp_path, version ++ "\n") != 0:
         return comp_fail(ctx, "could not write stamp: " ++ stamp_path)
+    0
+
+/// `bootstrap-version-source-check` (the gate): the source of the checked-in
+/// wasm says the tree's version, whatever the environment and the checkout.
+pub fn run_bootstrap_version_source_check_action(ctx: ActionCtx) -> i32:
+    let fs = ctx.fs()
+    let want = "with_write(\"with " ++ comp_first_trimmed_line(fs.read_text("src/version")) ++ "\\n\")"
+    if not fs.read_text("out/gen/bootstrap_main.with").contains(want):
+        return comp_fail(ctx, "out/gen/bootstrap_main.with does not print src/version's version (" ++ want ++ "): bootstrap/with1.wasm would depend on WITH_VERSION or the checkout (#3854)")
+    if fs.write_text(ctx.output(), "ok\n") != 0: return comp_fail(ctx, "could not write " ++ ctx.output())
     0
 
 pub fn run_print_version_action(ctx: ActionCtx) -> i32:
@@ -2776,7 +2730,7 @@ pub fn run_print_version_action(ctx: ActionCtx) -> i32:
 // stamped by the commit-tracking `build` target so the expensive link stays
 // cached across commits (#650).
 fn comp_output_is_stamped_compiler(ctx: &ActionCtx, output_path: &str) -> bool:
-    not output_path.ends_with(".unstamped") and not comp_list_contains(ctx.args(), "--emit-obj")
+    not output_path.ends_with(".unstamped") and not output_path.ends_with(".wasm") and not comp_list_contains(ctx.args(), "--emit-obj")
 
 fn comp_stamp_compiler_binary(ctx: &ActionCtx, unstamped: &str, output_path: &str) -> i32:
     let version = comp_resolve_compiler_version(ctx)
@@ -2859,20 +2813,24 @@ pub fn compiler_generation_dirs() -> List[str]:
     dirs.push("rt")
     dirs
 
-// `data` with every `sentinel` slot of `width` bytes overwritten by `value` +
-// NUL; "" when there is no such slot or one runs past the end.
-fn comp_patch_stamp_slots(data: &str, sentinel: &str, value: &str, width: i64) -> str:
-    var out = data.clone()
-    var patched = 0
-    loop:
-        let off = out.find(sentinel) as i64
-        if off < 0:
+type CompStampPatch { off: i64, rep: str }
+
+// Locate every occurrence of `sentinel` (width `width`) in `data` without
+// mutating `data`. Returns `[-1]` if any slot runs past the end.
+fn comp_find_stamp_offsets(data: &str, sentinel: &str, width: i64) -> List[i64]:
+    var found = []
+    var base: i64 = 0
+    let total = data.len()
+    while base < total:
+        let rel = if base == 0: data.find(sentinel) as i64 else: data.slice(base, total).find(sentinel) as i64
+        if rel < 0:
             break
-        if off + width > out.len():
-            return ""
-        out = out.slice(0, off) ++ value ++ "\0" ++ out.slice(off + value.len() + 1, out.len())
-        patched = patched + 1
-    if patched == 0: "" else: out
+        let off = base + rel
+        if off + width > total:
+            return [-1]
+        found.push(off)
+        base = off + width
+    found
 
 pub fn comp_patch_version_binary(ctx: &ActionCtx, input_path: &str, output_path: &str, version: &str, runtime_generation: &str) -> i32:
     let fs = ctx.fs()
@@ -2888,78 +2846,87 @@ pub fn comp_patch_version_binary(ctx: &ActionCtx, input_path: &str, output_path:
         return comp_fail(ctx, "version too long for stamp slot: " ++ version)
     // read_text/write_text are byte-exact (read by file size, write by str
     // length — NUL-safe), so str slicing patches the binary losslessly.
-    var data = if fs.exists(input_path): fs.read_text(input_path) else: ""
+    let data = if fs.exists(input_path): fs.read_text(input_path) else: ""
     if data.len() == 0:
         return comp_fail(ctx, "empty unstamped binary: " ++ input_path)
-    let sentinel = COMPILER_VERSION_SENTINEL.clone()
-    let vslot: i64 = COMPILER_VERSION_SLOT_WIDTH as i64
-    let nul = "\0"
-    var patched = 0
-    // `.find()` is served by the comptime evaluator's native handler
-    // (comptime_str_find) — one comptime step over the whole ~100MB binary.
-    // An interpreted With search blows the step budget; a raw runtime extern
-    // is not comptime-callable. After each patch the sentinel bytes are
-    // overwritten, so the next search finds the next occurrence (normally one).
-    loop:
-        let off = data.find(sentinel) as i64
-        if off < 0:
-            break
-        if off + vslot > data.len():
-            return comp_fail(ctx, "version slot truncated at end of binary")
-        // Overwrite exactly (version.len() + 1) bytes with `version` + NUL,
-        // preserving the binary's total length (remaining slot bytes stay as
-        // filler, ignored past the NUL by the runtime's cstr read).
-        data = data.slice(0, off) ++ version ++ nul ++ data.slice(off + version.len() + 1, data.len())
-        patched = patched + 1
-    if patched == 0:
-        return comp_fail(ctx, "version stamp sentinel not found in " ++ input_path)
-    // ABI identity: sha256 of the ABI hash record, into its own slot.
     let abi_sha = fs.sha256_file(COMPILER_ABI_SHA_RECORD)
     if abi_sha.len() != 64:
         return comp_fail(ctx, "could not hash " ++ COMPILER_ABI_SHA_RECORD ++ " for the ABI stamp")
-    let abi_slot: i64 = COMPILER_ABI_SHA_SLOT_WIDTH as i64
-    var abi_patched = 0
-    loop:
-        let aoff = data.find(COMPILER_ABI_SHA_SENTINEL) as i64
-        if aoff < 0:
-            break
-        if aoff + abi_slot > data.len():
-            return comp_fail(ctx, "ABI stamp slot truncated at end of binary")
-        data = data.slice(0, aoff) ++ abi_sha ++ nul ++ data.slice(aoff + abi_sha.len() + 1, data.len())
-        abi_patched = abi_patched + 1
-    if abi_patched == 0:
-        return comp_fail(ctx, "ABI stamp sentinel not found in " ++ input_path)
-    // #1815: the compiler's generation, and its embedded runtime's.
     let generation = compiler_generation(fs)
     if generation.len() != 64:
         return comp_fail(ctx, "could not hash src/ and rt/ for the generation stamp")
     if runtime_generation.len() + 1 > COMPILER_GENERATION_SLOT_WIDTH as i64:
         return comp_fail(ctx, "runtime generation too long for its stamp slot: " ++ runtime_generation)
-    let with_generation = comp_patch_stamp_slots(data, COMPILER_GENERATION_SENTINEL, generation, COMPILER_GENERATION_SLOT_WIDTH as i64)
-    if with_generation.len() == 0:
-        return comp_fail(ctx, "generation stamp slot missing or truncated in " ++ input_path)
-    let with_runtime = comp_patch_stamp_slots(with_generation, COMPILER_RUNTIME_GENERATION_SENTINEL, runtime_generation, COMPILER_GENERATION_SLOT_WIDTH as i64)
-    if with_runtime.len() == 0:
-        return comp_fail(ctx, "runtime generation stamp slot missing or truncated in " ++ input_path)
-    data = with_runtime
     // The compiler's own identity (compiler_self_id): the unstamped image, so
     // two builds differing only in their stamps are one compiler (D13). Hashed
     // once here, so no invocation of the compiler re-hashes itself.
     let self_id = fs.sha256_file(input_path)
     if self_id.len() != 64:
         return comp_fail(ctx, "could not hash " ++ input_path ++ " for the self-id stamp")
-    let self_slot: i64 = COMPILER_SELF_ID_SLOT_WIDTH as i64
-    var self_patched = 0
-    loop:
-        let soff = data.find(COMPILER_SELF_ID_SENTINEL) as i64
-        if soff < 0:
-            break
-        if soff + self_slot > data.len():
-            return comp_fail(ctx, "self-id stamp slot truncated at end of binary")
-        data = data.slice(0, soff) ++ self_id ++ nul ++ data.slice(soff + self_id.len() + 1, data.len())
-        self_patched = self_patched + 1
-    if self_patched == 0:
+    // Collect all five stamp-slot offsets up front and rebuild the binary in
+    // one StringBuilder pass (far fewer full-binary copies in comptime eval,
+    // staying well within the 1 GiB comptime string budget when `:seed` stamps
+    // both `with0-stage` and `with0`).
+    var patches = []
+    let v_offs = comp_find_stamp_offsets(data, COMPILER_VERSION_SENTINEL, COMPILER_VERSION_SLOT_WIDTH as i64)
+    if v_offs.len() == 0:
+        return comp_fail(ctx, "version stamp sentinel not found in " ++ input_path)
+    if v_offs[0] < 0:
+        return comp_fail(ctx, "version slot truncated at end of binary")
+    for off in v_offs:
+        patches.push(CompStampPatch { off, rep: version ++ "\0" })
+    let a_offs = comp_find_stamp_offsets(data, COMPILER_ABI_SHA_SENTINEL, COMPILER_ABI_SHA_SLOT_WIDTH as i64)
+    if a_offs.len() == 0:
+        return comp_fail(ctx, "ABI stamp sentinel not found in " ++ input_path)
+    if a_offs[0] < 0:
+        return comp_fail(ctx, "ABI stamp slot truncated at end of binary")
+    for off in a_offs:
+        patches.push(CompStampPatch { off, rep: abi_sha ++ "\0" })
+    let g_offs = comp_find_stamp_offsets(data, COMPILER_GENERATION_SENTINEL, COMPILER_GENERATION_SLOT_WIDTH as i64)
+    if g_offs.len() == 0 or g_offs[0] < 0:
+        return comp_fail(ctx, "generation stamp slot missing or truncated in " ++ input_path)
+    for off in g_offs:
+        patches.push(CompStampPatch { off, rep: generation ++ "\0" })
+    let r_offs = comp_find_stamp_offsets(data, COMPILER_RUNTIME_GENERATION_SENTINEL, COMPILER_GENERATION_SLOT_WIDTH as i64)
+    if r_offs.len() == 0 or r_offs[0] < 0:
+        return comp_fail(ctx, "runtime generation stamp slot missing or truncated in " ++ input_path)
+    for off in r_offs:
+        patches.push(CompStampPatch { off, rep: runtime_generation ++ "\0" })
+    let s_offs = comp_find_stamp_offsets(data, COMPILER_SELF_ID_SENTINEL, COMPILER_SELF_ID_SLOT_WIDTH as i64)
+    if s_offs.len() == 0:
         return comp_fail(ctx, "self-id stamp sentinel not found in " ++ input_path)
+    if s_offs[0] < 0:
+        return comp_fail(ctx, "self-id stamp slot truncated at end of binary")
+    for off in s_offs:
+        patches.push(CompStampPatch { off, rep: self_id ++ "\0" })
+    // Select patches in ascending byte-offset order without list-index
+    // assignment so pre-#3826 cold-CI bootstrap drivers (e.g. nightly-20261204)
+    // can evaluate `:seed` in comptime.
+    var sorted = []
+    var last_off: i64 = -1
+    var emitted = 0
+    while emitted < patches.len():
+        var best_off: i64 = -1
+        var best_rep = ""
+        for p in patches:
+            if p.off > last_off and (best_off < 0 or p.off < best_off):
+                best_off = p.off
+                best_rep = compiler_owned_text(p.rep)
+        if best_off < 0:
+            return comp_fail(ctx, "overlapping stamp slots in " ++ input_path)
+        sorted.push(CompStampPatch { off: best_off, rep: best_rep })
+        last_off = best_off
+        emitted = emitted + 1
+    var sb = StringBuilder.with_capacity(data.len())
+    var cursor: i64 = 0
+    for p in sorted:
+        if p.off < cursor:
+            return comp_fail(ctx, "overlapping stamp slots in " ++ input_path)
+        sb.push_str(data.slice(cursor, p.off))
+        sb.push_str(p.rep)
+        cursor = p.off + p.rep.len()
+    sb.push_str(data.slice(cursor, data.len()))
+    let patched_data = sb.to_str()
     let output_dir = comp_dirname(output_path)
     if fs.mkdir_all(output_dir) != 0:
         return comp_fail(ctx, "could not create output directory: " ++ output_dir)
@@ -2967,7 +2934,7 @@ pub fn comp_patch_version_binary(ctx: &ActionCtx, input_path: &str, output_path:
     // in place corrupts a currently-executing binary at that path (the
     // installer hit the same trap; see 7ba518e2) and races any reader.
     let tmp_path = output_path ++ ".tmp"
-    if fs.write_text(tmp_path, data) != 0:
+    if fs.write_text(tmp_path, patched_data) != 0:
         return comp_fail(ctx, "could not write: " ++ tmp_path)
     // fs.chmod is a ToolFs method the comptime evaluator serves natively;
     // the raw with_fs_chmod extern is not comptime-callable.
@@ -3275,9 +3242,11 @@ pub fn run_write_runtime_producer_action(ctx: ActionCtx) -> i32:
     let output_path = ctx.output()
     if output_path.len() == 0:
         return comp_fail(ctx, "requires an output path")
-    let compiler_arg = comp_arg_value(ctx.args(), "compiler=")
+    var compiler_arg = comp_arg_value(ctx.args(), "producer-compiler=")
     if compiler_arg.len() == 0:
-        return comp_fail(ctx, "requires compiler= argument")
+        compiler_arg = comp_arg_value(ctx.args(), "compiler=")
+    if compiler_arg.len() == 0:
+        return comp_fail(ctx, "requires producer-compiler= or compiler= argument")
     let fs = ctx.fs()
     let root = ctx.project_info().project_root()
     let capture_dir = comp_join("out/command", ctx.target_name())

@@ -77,17 +77,140 @@ fn merge[A, B, C](a: A, b: B) -> C
     ...
 ```
 
-`where` clauses may appear on functions, type declarations, and impl blocks:
+`where` clauses may appear on functions, type declarations, `impl` blocks, and
+`extend` blocks:
 
 ```
 type Wrapper[T] where T: Eq { inner: T }
 
 impl Showable for Pair where Pair: Describable:
     fn show(self: &Self) -> str: self.describe()
+
+extend[T] Iter[T]:
+    move fn sum() -> Materialized[T] where Materialized[T]: Default: ...
 ```
 
-The compiler validates that each constraint references a known type parameter
-and a known trait. Unknown type parameters or traits produce compile errors.
+Each `where` constraint's subject is a type parameter `T` in scope, a concrete
+type in scope (such as `where Pair: Describable`), or the built-in unary type
+operator `Materialized[T]` (§3.8b) applied to a type parameter `T` in scope,
+and its right-hand side names one or more known traits (joined by `+`,
+introducing no new type parameters). Parameterized trait bounds — whether
+written inline (`C: Trait[Args...]`) or in a `where` clause (`where C:
+Trait[Args...]`), including on a method's own type parameter inside a generic
+`impl` or `extend` block — may use any type expression formed from types and
+type parameters in scope and `Materialized[...]` as trait arguments (for
+example, `C: MyFromIter[Materialized[T]]`). Unknown types, type parameters, or
+traits in either the subject or any trait argument produce compile errors. All
+inline and `where` bounds — including `where Materialized[T]: Trait` and all
+substituted trait arguments of parameterized trait bounds — are checked eagerly
+at every call or instantiation site after substituting type parameters and
+evaluating `Materialized[...]`, never by trait name alone and never deferred to
+body monomorphization.
+
+### 11.2b Explicit Type Arguments at Calls and Bare-Constructor Completion
+
+A call to a generic function, method, or pipeline stage (`f[A...](...)`,
+`x.m[A...](...)`, `x |> m[A...](...)`, or `x |> m[A...]`) may supply explicit
+type arguments for the callee's **result-only type parameters** — those type
+parameters declared on the function or method that are not determined by the
+receiver, the value arguments, or their trait bounds — matched positionally in
+declaration order:
+
+```
+fn convert[T, C: FromVal[T]](x: T) -> C:
+    C.wrap(x)
+
+fn into_coll[T, I: Iter[T], C: MyFromIter[T]](src: I) -> C:
+    C.my_from_iter(src)
+
+let a = convert[Boxed[i32]](42i32)              // T = i32, C = Boxed[i32]
+let b = into_coll[Ring[i32]](xs.into_iter())    // T = i32, I = ListIntoIter[i32], C = Ring[i32]
+let c = world |> query[Position, Velocity]()    // binds both result-only parameters
+```
+
+When every type parameter of the callee is determined by the call's operands
+(for example, `id[i32](42)` on `fn id[T](x: T) -> T`), explicit type arguments
+are rejected: With infers operand-determined type parameters without ceremony.
+Supplying the wrong number of explicit type arguments for the callee's
+result-only type parameters is a compile error. Individual APIs may also forbid
+explicit type arguments where the language provides another canonical spelling
+(notably `str.parse`, §15.5).
+
+**Bare-constructor completion:** In an explicit type argument at a call (free
+call, method call, or pipeline stage), the caller may name a generic type
+constructor `Target` without its type arguments (for example, `convert[Boxed](42)`,
+`into_coll[Ring](xs)`, `xs.to[Ring]()`, or `xs |> collect[List]()`) whenever
+the corresponding type parameter `P` carries a parameterized trait bound
+`P: Trait[Args...]` (inline or in a `where` clause):
+
+1. **Bind operands first:** All operand-determined type parameters (from the
+   receiver, value arguments, and their trait bounds) and any concrete explicit
+   type arguments at the same call are bound first, and every `Materialized[...]`
+   expression inside `P`'s trait bounds is evaluated.
+2. **Unify all `impl`s of the trait for that type:** Under coherence (§11.4),
+   the compiler searches **all impls of `Trait` for `Target`** across the
+   program (not merely those in import scope, so adding or removing a `use`
+   never changes which type a call completes to) whose target type is an
+   instantiation of `Target` (`Target[U_1, ..., U_m]`, concrete or generic) and
+   unifies each `impl` header's `Trait[ImplArgs...]` against the substituted
+   `Trait[Args...]`. If `P` carries multiple parameterized trait bounds, the
+   selected `impl`s must agree on `Target`'s type arguments.
+3. **Unique complete solution:** Exactly one matching `impl` header is required,
+   and it must determine every non-defaulted type parameter of `Target` (any
+   trailing defaulted type parameter not fixed by the `impl` header takes its
+   declared default).
+4. **Eager bound checking:** The completed concrete type `Target[T_1, ..., T_m]`
+   is substituted for `P`, and every inline and `where` bound on the matched
+   `impl` as well as on the callee is checked eagerly at the call site.
+
+```
+extend[T] Iter[T]:
+    pub move fn to[C: MyFromIter[Materialized[T]]]() -> C: ...
+
+let boxed = convert[Boxed](42i32)  // Boxed completed to Boxed[i32] via impl[T] FromVal[T] for Boxed[T]
+let ring = xs.to[Ring]()           // Ring completed to Ring[i32] via impl[E] MyFromIter[E] for Ring[E]
+let views = into_coll[Ring](xs)    // Ring completed to Ring[&i32] via impl[E] MyFromIter[E] for Ring[E]
+```
+
+**Where bare-constructor completion is NOT permitted:** Bare generic type
+constructors without type arguments are permitted **only** in explicit type
+arguments at a call (above) and in collection-literal binding annotations
+(`let w: List = [1, 2, 3]`, §4.3c rule 1). They are rejected in every other
+type position: general `let`/`var`/`const`/`global` type annotations, struct
+and enum field declarations, function and method parameter and return
+signatures, `impl` and `extend` headers, `as` casts, and nested inside another
+type argument (`f[Option[List]]()`).
+
+**Failure cases:** All four failure modes are rejected eagerly at the call site:
+
+1. **`P` carries no parameterized trait bound** (for example, `fn make[C]() -> C`
+   called as `make[List]()`):
+   ```
+   error: cannot complete bare generic type constructor 'List' for type parameter 'C': 'C' has no parameterized trait bound to determine its type arguments
+     = help: specify full type arguments (e.g. 'List[T]') or constrain 'C' with a parameterized trait bound
+   ```
+2. **No matching `impl` header** (for example, `convert[PairBox](42i32)` where
+   `PairBox` implements `FromVal[(K, V)]`, not `FromVal[i32]`):
+   ```
+   error: cannot complete bare generic type constructor 'PairBox' for bound 'C: FromVal[i32]': no matching 'impl FromVal[i32] for PairBox[...]' found
+     = note: available implementation: impl[K, V] FromVal[(K, V)] for PairBox[K, V]
+   ```
+3. **Multiple matching `impl` headers (ambiguous completion)** (for example,
+   `impl Convert[i32] for Wrap[i32]` and `impl Convert[i32] for Wrap[f64]` both
+   match `Convert[i32]`):
+   ```
+   error: ambiguous bare generic type constructor 'Wrap' for bound 'C: Convert[i32]': multiple matching implementations found
+     = note: candidate 1: impl Convert[i32] for Wrap[i32]
+     = note: candidate 2: impl Convert[i32] for Wrap[f64]
+     = help: specify full type arguments explicitly (e.g. 'Wrap[i32]')
+   ```
+4. **Unconstrained type parameter on `Target`** (for example,
+   `impl[T, Tag] FromVal[T] for TaggedBox[T, Tag]` leaves `Tag` undetermined
+   when unified against `FromVal[i32]`):
+   ```
+   error: cannot complete bare generic type constructor 'TaggedBox' for bound 'C: FromVal[i32]': type parameter 'Tag' is not determined by 'impl[T, Tag] FromVal[T] for TaggedBox[T, Tag]'
+     = help: specify full type arguments explicitly (e.g. 'TaggedBox[...]')
+   ```
 
 ### 11.3 Static Dispatch by Default
 
@@ -139,21 +262,159 @@ possible monomorphizations.
 
 ### 11.4 Coherence (Orphan Rules)
 
-A trait implementation is permitted only if the trait or the type is
-defined in the current package. This ensures global coherence.
+A trait implementation `impl ... Trait for Target` is permitted only if
+`Trait` is defined in the current package or `Target` is local to the current
+package (`E1101`). This ensures global coherence across packages.
+
+**Trait implementations for view types (`&T`):** A trait may be implemented
+for a shared view type `&T` (for example, `impl[T] IntoIter[&T] for &List[T]`
+or `impl[T] IntoIter[&T] for &MyBag[T]`). `impl Drop` for any view type `&T`
+is forbidden (`E1201` — a view owns nothing and is always `Copy`). Inherent
+`impl &T:` blocks are not permitted: non-move `fn` methods declared on `T`
+already take `self: &T`, and view-specific implementations are written as
+`impl Trait for &T` or `extend` blocks.
+
+**Orphan rule for nominal, generic, and view targets (`E1101`):**
+
+- For a nominal or generic-instance target (`Foo`, `Foo[T]`), the target is
+  local iff its outermost nominal type constructor (`Foo`) is defined in the
+  current package. Type arguments do not confer locality (`List[LocalType]`
+  is foreign outside `List`'s package).
+- For a view target (`&T`, including generic views such as `&List[T]` or
+  `&Map[K, V]` and nested views such as `&&T` or `&Option[T]`), peel all
+  leading `&` layers to obtain the viewed type and take its outermost nominal
+  type constructor (the **underlying nominal type**: `List` for `&List[T]`,
+  `Map` for `&Map[K, V]`, `T` for `&&T`, `Option` for `&Option[T]`). The
+  view target is local iff that underlying nominal type is defined in the
+  current package. Thus every library author may implement a foreign trait
+  (such as `IntoIter`) for `&MyType` or `&MyColl[T]` in `MyType`/`MyColl`'s
+  defining package, while `impl ForeignTrait for &Option[MyType]` is rejected
+  (`E1101`) because `Option` is foreign.
+- A blanket implementation whose peeled target is a bare type parameter —
+  whether `impl[T] Trait for T` or a blanket view impl `impl[T] Trait for &T`
+  (or `&&T`) — has no local nominal type and is permitted **only in `Trait`'s
+  defining package** (`E1101` otherwise).
+- Built-in non-nominal types (primitives, tuples, arrays, slices, functions)
+  have no local nominal type outside the standard library.
+
+**Method resolution by `self`-parameter type (including view receivers):**
+For a method call `v.m(...)` whose receiver has type `R`, form the deref
+chain `R_0 = R`, `R_1 = *R_0`, `R_2 = *R_1`, … (§3.7). At each deref step
+`R_k` (starting from `R_0 = R`), method lookup matches candidates by their
+`self`-parameter type in order before advancing to `R_{k+1}`:
+
+1. **Exact `self: R_k`** (zero auto-ref, zero auto-deref): matches any
+   `move fn m()` declared for `R_k` (trait impl or extension on `R_k`) and,
+   when `R_k = &U`, any non-move `fn m()` declared on `U` (whose `self`
+   parameter is `&U = R_k`; similarly `mut fn m()` on `U` for a mutable
+   receiver place). In particular, when `R_k = &&T` (as inside
+   `fn clone_out[V: Clone](value: &V) -> V: value.clone()` instantiated with
+   `V = &File`), `&T`'s built-in `Clone` implementation (`fn clone(self: &&T)
+   -> &T`) has exact `self: &&T` and matches here at Step 1, returning `&T`.
+2. **Auto-ref `self: &R_k`**: matches **only** non-move `fn m()` declared for
+   `R_k`, with two explicit exclusions:
+   - Dot-method syntax at Step 2 does **not** reach `&T`'s built-in `Clone`
+     implementation by auto-ref. Built-in `Clone` on `&T` satisfies generic
+     `V: Clone` bounds (`fn clone_out[V: Clone](value: &V) -> V: value.clone()`
+     works for both `V = List[str]` and `V = &File`), while calling `f.clone()`
+     on a concrete `f: &File` where `File` is not `Clone` remains a compile
+     error — never silently returning another view where the programmer asked
+     for a copy.
+   - A `move fn m()` declared for `&R_k` is **not** reached by auto-ref from an
+     owned receiver `R_k`: calling `bag.into_iter()` on an owned `bag` whose
+     type has only a view impl (`impl IntoIter for &MyBag`) is a compile error
+     naming `(&bag).into_iter()`, never a silent observation.
+3. **Auto-mut-ref `self: &mut R_k`**: matches any `mut fn m()` declared for
+   `R_k` when the receiver is a mutable place.
+
+When multiple candidates match at the same step with the same `self` type
+(for example, a non-move `fn m()` on `T` and a `move fn m()` on `&T`, both
+having exact `self: &T`), they rank by the ordinary precedence rules below:
+an inherent method of `T` wins over any trait impl or extension; a trait impl
+method wins over any external extension; two trait impls of equal rank are a
+**compile-time ambiguity error** disambiguated by `Trait.m(v)` (D169); and
+two extensions follow §18.2 scope-tier precedence. Consequently, on
+`r: &List[str]`, `r.clone()` resolves to `List[str].clone` (`self: &List[str]`,
+Step 1) returning `List[str]`; on `f: &File` (where `File` is not `Clone`),
+`f.clone()` is a compile error (Step 2 excludes built-in `Clone for &T`), while
+`clone_out(&f)` inside `fn clone_out[V: Clone](value: &V) -> V` resolves
+`value.clone()` on `&&File` at Step 1 returning `&File`; on `r: &List[str]`,
+`r.into_iter()` resolves to `(&List[str]).into_iter` (`move fn`,
+`self: &List[str]`, Step 1) returning `ListIter[str]` rather than dereferencing
+to `List[str].into_iter` (`self: List[str]`, `R_1`); and on an owned `bag: MyBag`
+with only `impl IntoIter for &MyBag`, `bag.into_iter()` is a compile error
+naming `(&bag).into_iter()`.
+
+**Built-in forwarded traits for `&T` participate in coherence:** The standard
+observing traits automatically forwarded through shared views `&T` (§11.7) —
+together with `&T`'s built-in `Copy` and `Clone` implementations —
+participate in coherence as blanket implementations belonging to
+`std.traits`. Any explicit `impl` of those traits for any view type `&T`
+(concrete, generic, or blanket, in any package) overlaps the built-in
+implementation and is rejected as a coherence error (`E1201`).
+
+**General overlap checking across packages (`E1201`):** No two
+implementations of the same trait may overlap anywhere in a program. Overlap
+checking runs across all packages in the program (including `std` and the
+built-in forwarded view implementations) and checks **all pairwise
+combinations** of:
+
+1. concrete impls (`impl Trait for Foo`, `impl Trait for List[i32]`),
+2. generic-instance impls (`impl[T] Trait for List[T]`),
+3. view impls (`impl Trait for &Foo`, `impl[T] Trait for &List[T]`,
+   `impl[T] Trait for &&Foo`, `impl[T] Trait for &T`), and
+4. blanket impls (`impl[T: Bound] Trait for T`).
+
+Two implementations of the same trait are disjoint only when their target
+types (and, for parameterized traits, trait arguments) cannot unify — for
+example, `List[T]` and `&List[T]` are disjoint because a nominal type never
+unifies with a view type — or when the target of one is a concrete/nominal
+(or view-of-nominal) type whose closed set of trait implementations under
+the orphan rule provably excludes a required bound of the other (for example,
+`impl[T] IntoIter[&T] for &MyColl[T]` is disjoint from `impl[T, I: Iter[T]]
+IntoIter[T] for I` because `&MyColl[T]` does not implement `Iter`, and no
+downstream package may add `impl Iter for &MyColl[T]`).
+
+**No specialization, no negative trait bounds, no impl priorities.** Any pair
+of implementations that cannot be shown disjoint under the rules above is
+rejected with `E1201`. In particular, two blanket implementations whose
+target types unify (such as `for I` and `for &C`, which unify at `I = &C`)
+overlap and are rejected even when they carry different positive trait
+bounds.
 
 **Extension block coherence:** `extend` blocks (§9.5) follow similar
 rules to prevent method conflicts across packages:
 
-- You may `extend` any type with new methods.
-- If two packages in scope extend the same type with the same method
-  name, calling that method is a **compile error** (ambiguous). The
-  caller must disambiguate using the fully-qualified syntax:
-  `pkg_a.method_name(value)`.
-- Extension methods **never shadow** inherent methods (defined in the
-  same module as the type). Inherent methods always win.
-- Extension methods are resolved by import: only methods from
-  packages in the current `use` scope are candidates.
+- You may `extend` any concrete type or any trait in scope (`extend[T]
+  Iter[T]:`) with new methods; orphan rules do not restrict `extend` blocks
+  because extensions are lexically scoped by import and do not establish trait
+  conformance. In an extension of a trait, `Self` denotes the concrete
+  implementing type at each call site (§9.5); because `Self` is unknown behind
+  an erased trait object, an extension method of a trait cannot be called on
+  `dyn Trait`.
+- Inherent methods of a concrete type (methods in `impl Type:` or in an `extend
+  Type:` declared in `Type`'s own module) and the type's own trait `impl`
+  methods **always win** over every external extension — both concrete-type
+  extensions and trait extensions (`extend[..] Trait[..]:`). Extension methods
+  **never shadow** inherent methods.
+- Extension methods are resolved strictly by scope: only extensions declared in
+  the current module, explicitly imported modules (`use`), or the active prelude
+  are candidates. Ambient standard-library fallback (§18.2 tier 5) never brings
+  extension methods into scope (for example, `std.random`'s `shuffled` on
+  `Iter[T]` requires `use std.random`).
+- Among visible extensions matching a receiver type (whether extending the
+  concrete type or a trait it implements), precedence follows the scope tiers of
+  §18.2: **current module > explicit `use` imports > prelude**. Adding a new
+  extension method to the prelude therefore never breaks or rebinds an existing
+  local or explicitly imported extension of the same name.
+- If two or more visible extensions in the **same** winning tier provide the
+  same method name for a receiver (for example, two explicitly imported packages
+  `use slug` and `use url` both extending `str` or `Iter[T]` with `tag`, or two
+  same-tier trait extensions on traits the receiver implements), calling that
+  method is a **compile error** (ambiguous). The caller disambiguates using
+  qualified call syntax: `pkg_a.method_name(value, ...)` (or the module's
+  self-name, §18.1, or `std.mod.method_name(value, ...)` for a shadowed prelude
+  extension).
 
 ```
 // In package `slug`:
@@ -234,28 +495,63 @@ concrete type.
 ### 11.6 Feature Scope (v1.0)
 
 Supported: generic type parameters, optional bounds, multiple bounds,
-default methods, async methods in traits, `where` clauses, blanket impls,
-associated types (basic), sealed traits.
+default methods (including generic default methods), async methods in traits,
+parameterized trait bounds and `where` clauses (including unary
+`where Materialized[T]: Trait` and `Materialized[T]` inside trait bound
+arguments, checked eagerly with all substituted trait arguments at
+call/instantiation sites), explicit result-only call type arguments with
+bare-constructor completion (§11.2b), constrained trait extensions
+(`extend[T] Trait[T]:`), blanket impls, associated types (with bounds and
+single-hop projections), view-type impls, sealed traits.
 
-Not supported in v1.0: `Self` type in associated type references,
-associated type bound checking, higher-kinded types, lifetime
-parameters on traits.
+Not supported in v1.0: multi-hop associated type projections (`T.A.B`),
+associated type equality constraints (`T: Trait[Assoc = U]`), `dyn Trait`
+over traits with unconstrained associated types, arbitrary compound type
+expressions on the left-hand side of `where` clauses (beyond bare `T`,
+concrete types, and unary `Materialized[T]`), higher-kinded types, lifetime
+parameters on traits, specialization, negative trait bounds, impl priorities.
 
-**Associated types (basic):** Traits can declare associated types and impls
-can provide concrete bindings:
+**Associated types:** Traits may declare associated types with optional
+trait bounds (including parameterized trait bounds such as `type Iter: Iter[T]`)
+and optional defaults (`type Item = i32`). Every `impl` of the trait
+(concrete, generic, or blanket) must bind every required associated type, and
+the bound type must satisfy every declared bound on that associated type.
+Missing required associated types and bound violations are compile errors.
 
 ```
-trait Container:
-    type Item
+trait IntoIter[T]:
+    type Iter: Iter[T]
+    move fn into_iter() -> Self.Iter
 
-impl Container for IntVec:
-    type Item = i32
+impl[T] IntoIter[T] for List[T]:
+    type Iter = ListIntoIter[T]
+    move fn into_iter() -> ListIntoIter[T]: ListIntoIter { list: self }
 ```
 
-Default associated types are supported (`type Item = i32` in the trait).
-Missing required associated types produce a compile error. `Self.Item`
-references in type expressions and associated type bound checking
-(`type Item: Eq`) are deferred.
+**Associated type projections (single-hop):**
+
+- `Self.Assoc` is permitted in trait method signatures, default method bodies,
+  and impl method signatures and bodies; it resolves to the impl's binding for
+  `Assoc`.
+- `T.Assoc` is permitted for any generic type parameter `T` constrained by a
+  trait declaring `Assoc` (via an inline bound or `where` clause), in generic
+  function signatures and bodies, generic `impl` headers and bodies, and
+  generic `type` and `enum` field declarations:
+
+```
+pub type Flattened[C, U, I] where C: IntoIter[U], I: Iter[C] {
+    inner: I,
+    pending: Option[C.Iter],
+}
+```
+
+- If `T` is constrained by two distinct traits in scope that both declare an
+  associated type named `Assoc`, bare `T.Assoc` is ambiguous and rejected.
+- **One owner per fact (D65, Law 3):** Semantic analysis owns associated-type
+  binding lookup, bound checking, and projection normalization. Every concrete
+  instantiation records Sema's resolved types; MIR lowering and codegen
+  consume those resolved types directly and never re-derive a projection or
+  substitute a placeholder/default type.
 
 **Sealed traits:** The `@[sealed]` attribute restricts a trait so that only
 the defining module can implement it:
@@ -282,8 +578,9 @@ impl[T: Display] Printable for T:
     fn print(self: &Self): print(self.display())
 ```
 
-The compiler checks for overlaps between blanket and direct impls to prevent
-ambiguity.
+Blanket impls are subject to the orphan rule (`E1101`) and general
+cross-package overlap checking (`E1201`) against all other impls (§11.4),
+with no specialization, negative trait bounds, or priorities.
 
 ### 11.7 Syntax Traits
 
@@ -307,9 +604,18 @@ pointers order by address (§16). The prelude traits `Add`, `Sub`, `Mul`,
 bounds and documentation, but an unbounded generic does not need to name
 them.
 
+**Forwarded observing traits on `&T`:** The five observing traits **`Eq`,
+`Ord`, `Key`, `Display`, and `Debug`** (and no other traits) are
+automatically forwarded through shared views `&T` to the pointee `T` (so `&T`
+satisfies them iff `T` does, preserving value equality, ordering, hashing,
+and formatting). This single list is owned in one place in Sema (Law 3, D65),
+and these five forwarded implementations participate in coherence (§11.4,
+`E1201`).
+
 | Trait | Unlocks | Syntax |
 |-------|---------|--------|
 | `Iter[T]` | `for` loops | `for x in expr:` |
+| `IntoIter[T]` | Implicit & explicit iteration | `for x in expr:`, `|>`, `expr.adapter(...)`, `Iter`-constrained arguments, `expr.into_iter()` |
 | `Contains[T]` | Membership test | `x in collection`, `x not in collection` |
 | `IndexGet[I, O]` | Subscript read | `expr[index]` |
 | `IndexPlace[I, O]` | Subscript read/write (place) | `expr[index] = val` |
@@ -457,13 +763,15 @@ trait Ord:
 
 **Keys (D96).** A type is a *key*, a `HashMap` key or a `HashSet` element,
 when its `==` is structural and no part of it is a float: the integers,
-`bool`, `str`, raw pointers, and tuples, fixed arrays, `List`, `Option`,
-`Result`, `Box` and declared types whose parts are keys. Every key
-implements `Key`, which is the bound a generic container states
-(`K: Key`). A float part is refused as a key; the error names `std`'s
-`TotalF64`, a float with a total order. The map owns its keys and nothing
-else can mutate one while it is inside, so a `List` is as good a key as an
-integer.
+`bool`, `str`, raw pointers (`*const T`, `*mut T`, and `extern "C" fn`),
+and tuples, fixed arrays, `List`, `Option`, `Result`, `Box` and declared
+types whose parts are keys. Every key implements `Key`, which is the bound
+a generic container states (`K: Key`). A float part is refused as a key;
+the error names `std`'s `TotalF64`, a float with a total order. A With
+callable type (`fn(A) -> R`, §12.4) has no equality, ordering, or `Key`
+(neither directly nor as a part of a composite key). The map owns its keys
+and nothing else can mutate one while it is inside, so a `List` is as good
+a key as an integer.
 
 `std.TotalF64` (and `TotalF32`) wraps a float as a key. Its `==` is
 numeric with two changes: every NaN equals every NaN, and `-0.0` equals

@@ -1,0 +1,17 @@
+//! expect-error: ephemeral references cannot be stored in structs
+// D139 Item 0 / D272: `List[(str, &Res)]` from `zip |> collect[List]()` cannot
+// be stored in a non-ephemeral struct field.
+
+type Res { n: i32 }
+impl Drop for Res:
+    move fn drop(): ()
+
+type PairCache { pairs: List[(str, &Res)] }
+
+fn main:
+    let ks: List[str] = ["a", "b"]
+    var vs: List[Res] = []
+    vs.push(Res { n: 1 })
+    vs.push(Res { n: 2 })
+    let pc = PairCache { pairs: ks.iter().zip(vs.iter()) |> collect[List]() }
+    print(f"{pc.pairs.len()}")

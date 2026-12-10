@@ -1,3 +1,5 @@
+use compiler.foundation.Ids.NodeId
+use compiler.foundation.Ids.TypeId
 // CodegenVector — LLVM lowering of §4.3d SIMD vectors (D78, #1874).
 //
 // Sema decided each fact and MIR placed it (SemaVector.with, MirVector.with);
@@ -78,8 +80,8 @@ impl Codegen:
             had_error = 1
             codegen_error_detail = "missing LLVM intrinsic " ++ name
             return 0
-        let fn_val = wl_get_intrinsic_decl(llmod, id, list_data_i64(overloads), overloads.len() as i32)
-        let fn_ty = wl_intrinsic_get_type(context, id, list_data_i64(overloads), overloads.len() as i32)
+        let fn_val = wl_get_intrinsic_decl(llmod, id, list_data_i64(overloads), overloads.len())
+        let fn_ty = wl_intrinsic_get_type(context, id, list_data_i64(overloads), overloads.len())
         wl_build_call(builder, fn_ty, fn_val, list_data_i64(args), args.len())
 
     // Whether any lane of a `<N x i1>` is set, as an i1.
@@ -306,7 +308,7 @@ impl Codegen:
         let op = sema.vector_ops.get(node) ?? 0
         if op != VectorOp.CONSTRUCT as i32 and op != VectorOp.SPLAT as i32:
             return 0
-        let extra_start = pool.get_data1(node)
+        let extra_start = pool.get_data1(node as NodeId)
         let vals: List[i64] = []
         for i in 0..n:
             let arg = pool.get_extra(extra_start + (if op == VectorOp.SPLAT as i32: 0 else: i))

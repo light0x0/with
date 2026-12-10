@@ -47,92 +47,6 @@ env:
   WITH_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version || '' }}
 
 jobs:
-  dll-copy-diagnostics:
-    name: Diagnose Mesa copy on windows-${{ matrix.arch }}
-    if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_run != ''
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: windows-latest
-            seed_version: nightly-20261202-46809208684-1-2eebc0002979
-            seed_asset: with-windows-x86_64.exe
-            seed_sha256: f7266564e4b5ca1859ca4c4d1dd4af022e8ff1f70c566992397254e26a5ec1a5
-            mesa_arch: x64
-            mesa_sha256: 418f1938dc48d401538cf6440d3c718e2f456ef2023e44133105263f483e903f
-          - arch: aarch64
-            runner: windows-11-arm
-            seed_version: seed-windows-aarch64
-            seed_asset: with-windows-aarch64.exe
-            seed_sha256: d748d4efb9ed01e113d90fd582fc05d153335cfb86f4bd3255e428063957621c
-            mesa_arch: arm64
-            mesa_sha256: bd1c00a49504b3efe20037cf29fa437380cfb5cbe73f196272624b94938330f1
-    steps:
-      - name: Require diagnostic channel
-        run: test "${{ inputs.channel }}" = test
-      - name: Checkout copy fixture
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the pinned driver and actual Mesa library
-        run: |
-          mkdir -p out/dll-copy-probe
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o out/diagnostic-seed.exe "https://github.com/withlang-dev/with/releases/download/${{ matrix.seed_version }}/${{ matrix.seed_asset }}"
-          printf '%s  %s\n' '${{ matrix.seed_sha256 }}' out/diagnostic-seed.exe | sha256sum -c -
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o out/mesa.7z "https://github.com/mmozeiko/build-mesa/releases/download/26.2.2/mesa-llvmpipe-${{ matrix.mesa_arch }}-26.2.2.7z"
-          printf '%s  %s\n' '${{ matrix.mesa_sha256 }}' out/mesa.7z | sha256sum -c -
-          7z x -y -oout/dll-copy-probe out/mesa.7z opengl32.dll
-          mv out/dll-copy-probe/opengl32.dll out/dll-copy-probe/source.dll
-      - name: Initialize isolated copy project
-        working-directory: out/dll-copy-probe
-        run: ../diagnostic-seed.exe init .
-      - name: Install copy action
-        run: cp tools/diagnose_dll_copy_build.with out/dll-copy-probe/build.with
-      - name: Copy through the pinned evaluator
-        working-directory: out/dll-copy-probe
-        run: ../diagnostic-seed.exe build --strict-effects
-      - name: Compare original and copied DLL bytes
-        if: always()
-        working-directory: out/dll-copy-probe
-        run: |
-          ls -l source.dll out/copied.dll
-          file source.dll out/copied.dll
-          sha256sum source.dll out/copied.dll
-          cmp source.dll out/copied.dll
-      - name: Reproduce the UAT's external absolute source
-        working-directory: out/dll-copy-probe
-        continue-on-error: true
-        run: |
-          cp out/copied.dll out/relative-copy.dll
-          cp source.dll ../external-source.dll
-          rm out/copied.dll
-          export WITH_UAT_OPENGL32_DLL="$(cygpath -m "$PWD/../external-source.dll")"
-          ../diagnostic-seed.exe build --strict-effects
-      - name: Inspect external-path copy result
-        if: always()
-        working-directory: out/dll-copy-probe
-        run: |
-          ls -l source.dll out/copied.dll
-          file source.dll out/copied.dll
-          sha256sum source.dll out/copied.dll
-          cmp source.dll out/copied.dll
-      - name: Preserve DLL evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: dll-copy-windows-${{ matrix.arch }}
-          retention-days: 7
-          path: |
-            out/dll-copy-probe/source.dll
-            out/dll-copy-probe/out/copied.dll
-            out/dll-copy-probe/out/relative-copy.dll
-
   package-diagnostics:
     name: Diagnose ${{ matrix.package }} on windows-${{ matrix.arch }}
     if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_run != ''
@@ -232,10 +146,6 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-latest
             sdk_host_tag: linux-x86_64
-            seed_repo: withlang-dev/with
-            seed_version: nightly-20261202-46809208684-1-2eebc0002979
-            seed_asset: with-linux-x86_64
-            seed_sha256: b84add36c379019321a5ff1ca46e0ef0b33c5a02625120280b157a83067b35cc
             sdk_version: nightly-sdk-20261129-ec4b75e298de
             sdk_asset: with-llvm-sdk-22.1.6-linux-x86_64.tar.gz
             sdk_sha256: cb70386ad05baea3447dda770f31c1916ed97818a60707a4f8d6413241b7bd2f
@@ -250,10 +160,6 @@ jobs:
       attestations: write
       issues: write
     env:
-      WITH_SEED_REPO: ${{ matrix.seed_repo }}
-      WITH_SEED_VERSION: ${{ matrix.seed_version }}
-      WITH_SEED_ASSET: ${{ matrix.seed_asset }}
-      WITH_SEED_SHA256: ${{ matrix.seed_sha256 }}
       WITH_SDK_REPO: ${{ github.repository }}
       WITH_SDK_VERSION: ${{ matrix.sdk_version }}
       WITH_SDK_ASSET: ${{ matrix.sdk_asset }}
@@ -285,15 +191,6 @@ jobs:
             echo "WITH_VERSION=$src" >> "$GITHUB_ENV"
           fi
 
-      - name: Fetch verified bootstrap seed
-        run: |
-          set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o src/main \
-            "https://github.com/$WITH_SEED_REPO/releases/download/$WITH_SEED_VERSION/$WITH_SEED_ASSET"
-          printf '%s  %s\n' "$WITH_SEED_SHA256" src/main | shasum -a 256 -c -
-          chmod +x src/main
-          src/main version
-
       - name: Fetch verified static LLVM SDK
         run: |
           set -euo pipefail
@@ -322,39 +219,29 @@ jobs:
           fi
           "$LLVM_PREFIX/bin/clang" --version
           "$LLVM_PREFIX/bin/cmake" --version
-          export PATH="$LLVM_PREFIX/bin:$PATH"
-          symbol="$("$LLVM_PREFIX/bin/llvm-nm" -g "$LLVM_PREFIX/lib/libclang.a" | ./src/main -n 'if line.ends_with("clang_createIndex"): print(line)')"
-          test -n "$symbol"
           printf '%s\n' "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
 
-      - name: Verify dependency graph
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :deps
+      - name: Bootstrap verified seed
+        uses: ./.github/actions/bootstrap-seed
+        with:
+          output: src/main
 
-      - name: Build seed to release compiler
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build
+      - name: Verify bootstrap seed version
+        run: |
+          set -euo pipefail
+          src/main version
+          symbol="$("$LLVM_PREFIX/bin/llvm-nm" -g "$LLVM_PREFIX/lib/libclang.a" | ./src/main -n 'if line.ends_with("clang_createIndex"): print(line)')"
+          test -n "$symbol"
 
-      - name: Verify fixpoint
+      - name: Build, fixpoint, full battery, and record last-green (build :release-pre-uat)
+        # Single graph invocation covering :deps, release compiler build,
+        # :fixpoint, full-suite :test (WITH_TEST_FULL=1), and
+        # :last-green-record — avoiding 5 redundant build.with evaluations and
+        # duplicate PR-subset + full-suite runs when :release-uat runs next.
         env:
           WITH: ${{ github.workspace }}/src/main
-        run: src/main build :fixpoint
-
-      - name: WebAssembly fixtures
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :wasm-tests
-
-      - name: Green battery (build :test)
-        # The release UAT gate requires last-green, and last-green requires the
-        # test-green evidence `:test` records: the asset this job publishes is
-        # the one the battery blessed, not merely the one that fixpointed.
-        # Driven by the pinned seed: seed-driver refuses any other driver.
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :test
+          WITH_TEST_FULL: "1"
+        run: src/main build :release-pre-uat
 
       # A red battery leaves its evidence on the runner: the per-test captures
       # and the complexity rows are what a fix needs (D137: a red run is filed
@@ -374,11 +261,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Record last-green (the release UAT gate reads it)
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :last-green-record
-
       # Packaging and publish run the rebuilt binary. The release UAT below
       # stays seed-driven, as every gate is and as the Windows lanes and the
       # local legs run it: seed-driver refuses any other driver, and the
@@ -386,6 +268,15 @@ jobs:
       # binary ("is not the pinned seed").
       - name: Select rebuilt compiler for packaging and publish
         run: echo "WITH=$GITHUB_WORKSPACE/out/release/bin/with" >> "$GITHUB_ENV"
+
+      - name: Restore C package source build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/with/c-builds
+          key: with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-${{ github.sha }}
+          restore-keys: |
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Provide a display and software OpenGL (Linux)
         if: runner.os == 'Linux'
@@ -396,12 +287,14 @@ jobs:
           # software OpenGL 4.5 the raylib spiral UAT renders through.
           sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri \
             libgl-dev libegl-dev libx11-dev libxext-dev libxfixes-dev libxi-dev \
-            libxinerama-dev libxrandr-dev libxcursor-dev
+            libxinerama-dev libxrandr-dev libxcursor-dev libxss-dev
 
       - name: Release UAT (Linux, under Xvfb)
         if: runner.os == 'Linux'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
+          SDL_AUDIO_DRIVER: "dummy"
+          WITH_TEST_FULL: "1"
         run: WITH="$GITHUB_WORKSPACE/src/main" xvfb-run -a -s "-screen 0 1280x800x24" ./src/main build :release-uat
 
       - name: Release UAT (macOS)
@@ -412,6 +305,7 @@ jobs:
         # software rasterizer, and the spiral draws into a real window.
         env:
           WITH_GET_CMAKE_RAYLIB: "PLATFORM=RGFW;OPENGL_VERSION=Software;USE_EXTERNAL_GLFW=OFF"
+          WITH_TEST_FULL: "1"
         if: runner.os == 'macOS'
         # raylib's own sources include Apple framework headers (IOKit,
         # CoreAudio) that only Apple's SDK carries, and the compiler reads no
@@ -431,6 +325,11 @@ jobs:
           path: |
             out/uat/**/step-*.stdout
             out/uat/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/step-*.stdout
+            out/battery-uat-full/scenarios/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/cross-*.stdout
+            out/battery-uat-full/scenarios/**/cross-*.stderr
+            out/battery-uat-full/scenarios/**/uat.stdout
             out/release-uat/
           if-no-files-found: ignore
           retention-days: 7
@@ -536,10 +435,6 @@ jobs:
           - platform: darwin-aarch64
             runner: macos-latest
             sdk_host_tag: darwin-arm64
-            seed_repo: withlang-dev/with
-            seed_version: nightly-20261202-46809208684-1-2eebc0002979
-            seed_asset: with-darwin-aarch64
-            seed_sha256: f28fed464b52fcf93c7c18dba7cd964b75aff91055c957559ee979eea2d1519c
             sdk_version: nightly-sdk-20261004-8b0595267bb0
             sdk_asset: with-llvm-sdk-22.1.6-darwin-aarch64.tar.gz
             sdk_sha256: d3abcdfd6f6ccc8094929e4053a15c28c45d1672108d5755460cd51607bd9406
@@ -554,10 +449,6 @@ jobs:
       attestations: write
       issues: write
     env:
-      WITH_SEED_REPO: ${{ matrix.seed_repo }}
-      WITH_SEED_VERSION: ${{ matrix.seed_version }}
-      WITH_SEED_ASSET: ${{ matrix.seed_asset }}
-      WITH_SEED_SHA256: ${{ matrix.seed_sha256 }}
       WITH_SDK_REPO: ${{ github.repository }}
       WITH_SDK_VERSION: ${{ matrix.sdk_version }}
       WITH_SDK_ASSET: ${{ matrix.sdk_asset }}
@@ -585,15 +476,6 @@ jobs:
           else
             echo "WITH_VERSION=$src" >> "$GITHUB_ENV"
           fi
-
-      - name: Fetch verified bootstrap seed
-        run: |
-          set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o src/main \
-            "https://github.com/$WITH_SEED_REPO/releases/download/$WITH_SEED_VERSION/$WITH_SEED_ASSET"
-          printf '%s  %s\n' "$WITH_SEED_SHA256" src/main | shasum -a 256 -c -
-          chmod +x src/main
-          src/main version
 
       - name: Fetch verified static LLVM SDK
         run: |
@@ -623,35 +505,25 @@ jobs:
           fi
           "$LLVM_PREFIX/bin/clang" --version
           "$LLVM_PREFIX/bin/cmake" --version
-          export PATH="$LLVM_PREFIX/bin:$PATH"
-          symbol="$("$LLVM_PREFIX/bin/llvm-nm" -g "$LLVM_PREFIX/lib/libclang.a" | ./src/main -n 'if line.ends_with("clang_createIndex"): print(line)')"
-          test -n "$symbol"
           printf '%s\n' "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
 
-      - name: Verify dependency graph
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :deps
+      - name: Bootstrap verified seed
+        uses: ./.github/actions/bootstrap-seed
+        with:
+          output: src/main
 
-      - name: Build seed to release compiler
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build
+      - name: Verify bootstrap seed version
+        run: |
+          set -euo pipefail
+          src/main version
+          symbol="$("$LLVM_PREFIX/bin/llvm-nm" -g "$LLVM_PREFIX/lib/libclang.a" | ./src/main -n 'if line.ends_with("clang_createIndex"): print(line)')"
+          test -n "$symbol"
 
-      - name: Verify fixpoint
+      - name: Build, fixpoint, full battery, and record last-green (build :release-pre-uat)
         env:
           WITH: ${{ github.workspace }}/src/main
-        run: src/main build :fixpoint
-
-      - name: WebAssembly fixtures
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :wasm-tests
-
-      - name: Green battery (build :test)
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :test
+          WITH_TEST_FULL: "1"
+        run: src/main build :release-pre-uat
 
       # A red battery leaves its evidence on the runner: the per-test captures
       # and the complexity rows are what a fix needs (D137: a red run is filed
@@ -671,11 +543,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Record last-green (the release UAT gate reads it)
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: src/main build :last-green-record
-
       # Packaging and publish run the rebuilt binary. The release UAT below
       # stays seed-driven, as every gate is and as the Windows lanes and the
       # local legs run it: seed-driver refuses any other driver, and the
@@ -683,6 +550,15 @@ jobs:
       # binary ("is not the pinned seed").
       - name: Select rebuilt compiler for packaging and publish
         run: echo "WITH=$GITHUB_WORKSPACE/out/release/bin/with" >> "$GITHUB_ENV"
+
+      - name: Restore C package source build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/with/c-builds
+          key: with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-${{ github.sha }}
+          restore-keys: |
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Release UAT (macOS)
         # The runner's session has a WindowServer but no GPU: NSGL finds no
@@ -692,6 +568,7 @@ jobs:
         # software rasterizer, and the spiral draws into a real window.
         env:
           WITH_GET_CMAKE_RAYLIB: "PLATFORM=RGFW;OPENGL_VERSION=Software;USE_EXTERNAL_GLFW=OFF"
+          WITH_TEST_FULL: "1"
         # raylib's own sources include Apple framework headers (IOKit,
         # CoreAudio) that only Apple's SDK carries, and the compiler reads no
         # host SDK unless one is named (§16.1, D81). The runner has Xcode: name
@@ -710,6 +587,11 @@ jobs:
           path: |
             out/uat/**/step-*.stdout
             out/uat/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/step-*.stdout
+            out/battery-uat-full/scenarios/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/cross-*.stdout
+            out/battery-uat-full/scenarios/**/cross-*.stderr
+            out/battery-uat-full/scenarios/**/uat.stdout
             out/release-uat/
           if-no-files-found: ignore
           retention-days: 7
@@ -814,17 +696,6 @@ jobs:
       # stage2 == stage3 (fixpoint), then package the fixpoint-verified with.exe.
       # The unix matrix build above cannot cover Windows -- its steps use shasum,
       # tar -xzf, libclang.a and POSIX paths -- so Windows is a sibling job.
-      WITH_SEED_REPO: withlang-dev/with
-      # Seed from a released, versioned asset -- never a hand-cut
-      # seed-windows-x86_64-<sha> release (unapproved manual uploads). v0.15.1.4's
-      # with-windows-x86_64.exe is CI-produced by this workflow from post-#806 main,
-      # so it carries the win64 aggregate-return ABI fix. The old v0.15.1.3 seed
-      # predated that fix; a compiler bootstrapped from it self-perpetuates the
-      # miscompile and crashes (0xC0000005) compiling any regex literal at comptime.
-      # build and :fixpoint never compile a regex, so that poison shipped green.
-      WITH_SEED_VERSION: nightly-20261202-46809208684-1-2eebc0002979
-      WITH_SEED_ASSET: with-windows-x86_64.exe
-      WITH_SEED_SHA256: f7266564e4b5ca1859ca4c4d1dd4af022e8ff1f70c566992397254e26a5ec1a5
       # The windows-gnu SDK of sdk.lock (#1915): its own C runtime, so the
       # job reads no Visual Studio and no Windows SDK. The archive digest is
       # pinned here; the release republishes the verified archive as is.
@@ -879,14 +750,6 @@ jobs:
           test -f "$prefix/bin/lld-link.exe" || { echo "SDK lld-link.exe missing"; exit 1; }
           test -f "$prefix/libc/windows/include/stdio.h" || { echo "SDK C runtime missing"; exit 1; }
 
-      - name: Fetch verified Windows seed
-        run: |
-          set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o src/main.exe \
-            "https://github.com/$WITH_SEED_REPO/releases/download/$WITH_SEED_VERSION/$WITH_SEED_ASSET"
-          printf '%s  %s\n' "$WITH_SEED_SHA256" src/main.exe | sha256sum -c -
-          ./src/main.exe version
-
       - name: Configure native toolchain env
         run: |
           set -euo pipefail
@@ -899,45 +762,22 @@ jobs:
           # nothing here names Visual Studio or a Windows SDK.
           echo "$PWD/.deps/llvm-22.1.6-windows-x86_64-msvc/bin" >> "$GITHUB_PATH"
 
-      - name: Build seed to release compiler
-        run: ./src/main.exe build
-
-      # #2922: on the windows-aarch64 runner the HTTPS fetch helper connected
-      # to zlib.net and read no response, under the seed, while every other
-      # platform fetched in seconds. The seed-built helper is the lane's; the
-      # release-built one carries this tree's std.tls trace. Evidence only.
-      - name: Diagnose HTTPS fetch (test channel)
-        if: inputs.channel == 'test'
-        continue-on-error: true
-        env:
-          WITH_TLS_TRACE: "1"
-        run: |
-          mkdir -p out/fetch-diag
-          for who in seed release; do
-            if [ "$who" = seed ]; then c=./src/main.exe; else c=./out/release/bin/with.exe; fi
-            "$c" build build/https_fetch.with -o "out/fetch-diag/https_fetch_$who.exe" > "out/fetch-diag/compile_$who.log" 2>&1 || true
-            for url in https://zlib.net/fossils/zlib-1.3.2.tar.gz https://github.com/withlang-dev/with/releases/download/seed-windows-aarch64/with-windows-aarch64.exe.sha256; do
-              name=$(basename "$url")
-              timeout 120 "out/fetch-diag/https_fetch_$who.exe" --probe "$url" > "out/fetch-diag/probe_${who}_$name.log" 2>&1 || echo "probe rc=$?" >> "out/fetch-diag/probe_${who}_$name.log"
-              timeout 240 "out/fetch-diag/https_fetch_$who.exe" "$url" "out/fetch-diag/$name.$who" > "out/fetch-diag/fetch_${who}_$name.log" 2>&1 || echo "fetch rc=$?" >> "out/fetch-diag/fetch_${who}_$name.log"
-              ls -l "out/fetch-diag/$name.$who" >> "out/fetch-diag/fetch_${who}_$name.log" 2>&1 || true
-            done
-          done
-          ./src/main.exe run test/behavior/behav_crypto_kats.with > out/fetch-diag/crypto_kats_seed.log 2>&1 || echo "rc=$?" >> out/fetch-diag/crypto_kats_seed.log
-          ./out/release/bin/with.exe run test/behavior/behav_crypto_kats.with > out/fetch-diag/crypto_kats_release.log 2>&1 || echo "rc=$?" >> out/fetch-diag/crypto_kats_release.log
-          rm -f out/fetch-diag/*.seed out/fetch-diag/*.release
-
-      - name: Preserve HTTPS fetch diagnostics (test channel)
-        if: inputs.channel == 'test'
-        uses: actions/upload-artifact@v4
+      - name: Bootstrap verified Windows seed
+        uses: ./.github/actions/bootstrap-seed
         with:
-          name: fetch-diagnostics-${{ github.job }}
-          path: out/fetch-diag/
-          if-no-files-found: ignore
-          retention-days: 7
+          output: src/main.exe
 
-      - name: Verify fixpoint
-        run: ./src/main.exe build :fixpoint
+      - name: Verify bootstrap seed version
+        run: ./src/main.exe version
+
+      - name: Build, fixpoint, full battery, and record last-green (build :release-pre-uat)
+        env:
+          WITH_TEST_FULL: "1"
+        run: |
+          mkdir -p out/.ci-jobserver
+          export WITH_BUILD_JOBSERVER="$(cygpath -m "$PWD/out/.ci-jobserver")"
+          export WITH_BUILD_JOBSERVER_SLOTS=6
+          ./src/main.exe build :release-pre-uat
 
       - name: Regex smoke test (guard against poison seed)
         # build and :fixpoint never compile a regex, so a compiler that crashes
@@ -946,22 +786,6 @@ jobs:
         # no member imports, so a poison binary aborts and this step fails instead
         # of packaging it green.
         run: ./out/release/bin/with.exe check test/behavior/behav_regex_language_semantics.with
-
-      - name: WebAssembly fixtures
-        run: ./src/main.exe build :wasm-tests
-
-      - name: Green battery (build :test)
-        # last-green requires the test-green evidence `:test` records; driven
-        # with the seed as the selfhost lane does.
-        # Seed-bound (#3031), deleted with the seed pin that carries
-        # build_graph_test_window_for: the pinned seed's driver lets a
-        # critical-path lane run 32 tests at once; a driver handed a
-        # jobserver names no critical lane (see selfhost-windows.yml).
-        run: |
-          mkdir -p out/.ci-jobserver
-          export WITH_BUILD_JOBSERVER="$(cygpath -m "$PWD/out/.ci-jobserver")"
-          export WITH_BUILD_JOBSERVER_SLOTS=6
-          ./src/main.exe build :test
 
       # A red battery leaves its evidence on the runner: the per-test captures
       # and the complexity rows are what a fix needs (D137: a red run is filed
@@ -981,24 +805,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Record last-green (the release UAT gate reads it)
-        run: ./src/main.exe build :last-green-record
-
-      - name: Provide software OpenGL (Mesa llvmpipe)
-        # The runner's stock driver stops at OpenGL 1.1; raylib needs 3.3. The
-        # spiral UAT places this opengl32.dll beside the program it builds
-        # (WITH_UAT_OPENGL32_DLL; Windows loads a DLL from the program's own
-        # directory first). Pinned llvmpipe build from mmozeiko/build-mesa.
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/mesa-llvmpipe-x64-26.2.2.7z"
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$archive" \
-            "https://github.com/mmozeiko/build-mesa/releases/download/26.2.2/mesa-llvmpipe-x64-26.2.2.7z"
-          printf '%s  %s\n' "418f1938dc48d401538cf6440d3c718e2f456ef2023e44133105263f483e903f" "$archive" | sha256sum -c -
-          mkdir -p out/uat-mesa
-          7z x -y -oout/uat-mesa "$archive" opengl32.dll > /dev/null
-          test -f out/uat-mesa/opengl32.dll
-          echo "WITH_UAT_OPENGL32_DLL=out/uat-mesa/opengl32.dll" >> "$GITHUB_ENV"
+      - name: Restore C package source build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/with/c-builds
+          key: with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-${{ github.sha }}
+          restore-keys: |
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Release UAT
         # Driven by the seed, not the rebuilt binary: the UAT tests the
@@ -1006,6 +820,8 @@ jobs:
         # it, and its `build` dependency relinks out/release/bin/with.exe on
         # every invocation (#1157) — Windows cannot replace a running
         # executable ("could not rename out/release/bin/with.exe.tmp").
+        env:
+          WITH_TEST_FULL: "1"
         run: ./src/main.exe build :release-uat
 
       - name: Fetch native hang capture tool (test channel)
@@ -1033,14 +849,6 @@ jobs:
           WITH_PROFILE: '1'
         run: ../../../procdump/procdump64.exe -accepteula -mm -n 3 -s 15 -x ../../../package-dumps/libcurl ../../../release/bin/with.exe check src/main.with
 
-      - name: Inspect spiral DLL integrity (test channel)
-        if: ${{ failure() && inputs.channel == 'test' }}
-        continue-on-error: true
-        run: |
-          sha256sum "$WITH_UAT_OPENGL32_DLL" out/uat/raylib_spiral_windows/tmp/out/bin/opengl32.dll
-          "$LLVM_PREFIX/bin/llvm-readobj.exe" --file-headers "$WITH_UAT_OPENGL32_DLL" out/uat/raylib_spiral_windows/tmp/out/bin/opengl32.dll
-          ls -l out/uat/raylib_spiral_windows/tmp/out/bin
-
       - name: Preserve native package failure evidence (test channel)
         if: ${{ failure() && inputs.channel == 'test' }}
         uses: actions/upload-artifact@v4
@@ -1051,7 +859,6 @@ jobs:
             out/package-dumps
             out/release/bin/with.exe
             out/release/bin/*.pdb
-            out/uat/raylib_spiral_windows/tmp/out/bin/opengl32.dll
 
       # A red release UAT leaves its evidence in out/uat/<scenario>/step-N.*
       # and out/release-uat/; the log carries one line per scenario (the
@@ -1065,6 +872,11 @@ jobs:
           path: |
             out/uat/**/step-*.stdout
             out/uat/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/step-*.stdout
+            out/battery-uat-full/scenarios/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/cross-*.stdout
+            out/battery-uat-full/scenarios/**/cross-*.stderr
+            out/battery-uat-full/scenarios/**/uat.stdout
             out/release-uat/
           if-no-files-found: ignore
           retention-days: 7
@@ -1175,13 +987,6 @@ jobs:
       # sibling job rather than a `build` matrix entry because this platform's SDK
       # ships without .sha256/.manifest sidecars (as on Windows), so the archive
       # digest is pinned directly here instead of fetching sidecar files.
-      WITH_SEED_REPO: withlang-dev/with
-      # The seed.lock pin (#1915): a self-contained compiler that embeds its
-      # runtime, sysroot and lld, so it needs no runtime bundle, linker shim
-      # or host libxml2.
-      WITH_SEED_VERSION: nightly-20261202-46809208684-1-2eebc0002979
-      WITH_SEED_ASSET: with-linux-aarch64
-      WITH_SEED_SHA256: 12e658cb8e95a105a0f7781b5d7eeb50e6199e964ea5957041dd6763416aa4fe
       WITH_SDK_REPO: withlang-dev/with
       WITH_SDK_VERSION: nightly-sdk-20261129-ec4b75e298de
       WITH_SDK_ASSET: with-llvm-sdk-22.1.6-linux-aarch64.tar.gz
@@ -1236,40 +1041,24 @@ jobs:
           test -x "$prefix/bin/lld" || { echo "SDK lld missing"; exit 1; }
           echo "LLVM_PREFIX=$PWD/$prefix" >> "$GITHUB_ENV"
 
-      - name: Fetch verified seed
+      - name: Bootstrap verified seed
+        uses: ./.github/actions/bootstrap-seed
+        with:
+          output: src/main
+
+      - name: Verify bootstrap seed links
         run: |
           set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o src/main \
-            "https://github.com/$WITH_SEED_REPO/releases/download/$WITH_SEED_VERSION/$WITH_SEED_ASSET"
-          printf '%s  %s\n' "$WITH_SEED_SHA256" src/main | sha256sum -c -
-          chmod +x src/main
           ./src/main version
           # Fail fast if the seed cannot link, rather than part-way through a build.
           printf 'fn main:\n    print("seed links")\n' > "$RUNNER_TEMP/seedcheck.with"
           ./src/main run "$RUNNER_TEMP/seedcheck.with"
 
-      - name: Build seed to release compiler
-        run: ./src/main build
-
-      - name: Verify fixpoint
-        run: ./src/main build :fixpoint
-
-      - name: WebAssembly fixtures
+      - name: Build, fixpoint, no-host-toolchain, full battery, and record last-green (build :release-pre-uat)
         env:
           WITH: ${{ github.workspace }}/src/main
-        run: ./src/main build :wasm-tests
-
-      - name: No host toolchain
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: ./src/main build :no-host-toolchain
-
-      - name: Green battery (build :test)
-        # last-green requires the test-green evidence `:test` records; driven
-        # by the pinned seed (seed-driver refuses any other driver).
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: ./src/main build :test
+          WITH_TEST_FULL: "1"
+        run: ./src/main build :release-pre-uat
 
       # A red battery leaves its evidence on the runner: the per-test captures
       # and the complexity rows are what a fix needs (D137: a red run is filed
@@ -1289,10 +1078,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Record last-green (the release UAT gate reads it)
-        env:
-          WITH: ${{ github.workspace }}/src/main
-        run: ./src/main build :last-green-record
+      - name: Restore C package source build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/with/c-builds
+          key: with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-${{ github.sha }}
+          restore-keys: |
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Provide a display and software OpenGL
         run: |
@@ -1302,11 +1095,13 @@ jobs:
           # software OpenGL 4.5 the raylib spiral UAT renders through.
           sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri \
             libgl-dev libegl-dev libx11-dev libxext-dev libxfixes-dev libxi-dev \
-            libxinerama-dev libxrandr-dev libxcursor-dev
+            libxinerama-dev libxrandr-dev libxcursor-dev libxss-dev
 
       - name: Release UAT (under Xvfb)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
+          SDL_AUDIO_DRIVER: "dummy"
+          WITH_TEST_FULL: "1"
         run: WITH="$GITHUB_WORKSPACE/src/main" xvfb-run -a -s "-screen 0 1280x800x24" ./src/main build :release-uat
 
       # A red release UAT leaves its evidence in out/uat/<scenario>/step-N.*
@@ -1321,6 +1116,11 @@ jobs:
           path: |
             out/uat/**/step-*.stdout
             out/uat/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/step-*.stdout
+            out/battery-uat-full/scenarios/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/cross-*.stdout
+            out/battery-uat-full/scenarios/**/cross-*.stderr
+            out/battery-uat-full/scenarios/**/uat.stdout
             out/release-uat/
           if-no-files-found: ignore
           retention-days: 7
@@ -1404,9 +1204,6 @@ jobs:
 
   build-windows-aarch64:
     name: Verify and package windows-aarch64
-    # D225 (Eric, 2026-11-20): windows-aarch64 is not a supported platform
-    # until someone asks to use With there. The job is kept, disabled.
-    if: false
     runs-on: windows-11-arm
     timeout-minutes: 360
     defaults:
@@ -1424,16 +1221,10 @@ jobs:
       # stage3 (fixpoint), then package the fixpoint-verified with.exe. Like
       # build-windows this is a sibling job (not a `build` matrix entry): its
       # steps use cygpath/vswhere and the SDK ships without sidecars.
-      WITH_SEED_REPO: withlang-dev/with
-      # CI-produced by seed-windows-aarch64.yml (cross-built on Linux, published
-      # to the seed-windows-aarch64 prerelease) -- never a hand-uploaded asset.
-      WITH_SEED_VERSION: seed-windows-aarch64
-      WITH_SEED_ASSET: with-windows-aarch64.exe
-      WITH_SEED_SHA256: d748d4efb9ed01e113d90fd582fc05d153335cfb86f4bd3255e428063957621c
       WITH_SDK_REPO: withlang-dev/with
-      WITH_SDK_VERSION: sdk-windows-aarch64
+      WITH_SDK_VERSION: nightly-sdk-20261210-ac58980d029d
       WITH_SDK_ASSET: with-llvm-sdk-22.1.6-windows-aarch64.tar.gz
-      WITH_SDK_SHA256: f137ee12d0f55348da94e5e55b4ee43ef60e4a1788f23156f93f9d4f645454ee
+      WITH_SDK_SHA256: 12014727b66e70b548f98880092d8476765b0217f4511916ea31fb1a2249d191
       # Pin the worker pool to the arm64 runner's real core count (the seed's
       # rt_sysinfo reads the wrong SYSTEM_INFO offset, which would otherwise
       # oversubscribe the pool). Honoured before the core probe.
@@ -1477,14 +1268,6 @@ jobs:
           test -f "$prefix/lib/libclang.a" || { echo "SDK libclang.a missing"; exit 1; }
           test -f "$prefix/bin/lld-link.exe" || { echo "SDK lld-link.exe missing"; exit 1; }
 
-      - name: Fetch verified windows-aarch64 seed
-        run: |
-          set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o src/main.exe \
-            "https://github.com/$WITH_SEED_REPO/releases/download/$WITH_SEED_VERSION/$WITH_SEED_ASSET"
-          printf '%s  %s\n' "$WITH_SEED_SHA256" src/main.exe | sha256sum -c -
-          ./src/main.exe version
-
       - name: Configure native toolchain env
         run: |
           set -euo pipefail
@@ -1503,68 +1286,35 @@ jobs:
           kit_ver="$(ls "$kit_root" | grep -E '^10\.' | sort -V | tail -1)"
           echo "WITH_WINDOWS_UCRT_LIBDIR=$(cygpath -m "$kit_root/$kit_ver/ucrt/arm64")" >> "$GITHUB_ENV"
           echo "WITH_WINDOWS_UM_LIBDIR=$(cygpath -m "$kit_root/$kit_ver/um/arm64")" >> "$GITHUB_ENV"
-          echo "$PWD/.deps/llvm-22.1.6-windows-aarch64-msvc/bin" >> "$GITHUB_PATH"
+          echo "WITH_WINDOWS_MSVC_INCDIR=$(cygpath -m "$vs_root/VC/Tools/MSVC/$msvc_ver/include")" >> "$GITHUB_ENV"
+          kit_incroot="/c/Program Files (x86)/Windows Kits/10/Include"
+          kit_incver="$(ls "$kit_incroot" | grep -E '^10\.' | sort -V | tail -1)"
+          echo "WITH_WINDOWS_UCRT_INCDIR=$(cygpath -m "$kit_incroot/$kit_incver/ucrt")" >> "$GITHUB_ENV"
+          echo "WITH_WINDOWS_SHARED_INCDIR=$(cygpath -m "$kit_incroot/$kit_incver/shared")" >> "$GITHUB_ENV"
+          echo "WITH_WINDOWS_UM_INCDIR=$(cygpath -m "$kit_incroot/$kit_incver/um")" >> "$GITHUB_ENV"
+          echo "$(cygpath -m "$PWD/.deps/llvm-22.1.6-windows-aarch64-msvc/bin")" >> "$GITHUB_PATH"
           # The runner's ambient MSYS binutils nm cannot parse an arm64 COFF
           # image; the object-symbol and bundle-interface tests read nm through
           # bs_build_w_tool_from_env("NM", ...), so point them at the SDK's
           # llvm-nm (same as selfhost-windows-aarch64.yml).
           echo "NM=$(cygpath -m "$PWD/.deps/llvm-22.1.6-windows-aarch64-msvc/bin/llvm-nm.exe")" >> "$GITHUB_ENV"
 
-      - name: Build seed to release compiler
-        run: ./src/main.exe build
-
-      # #2922: on the windows-aarch64 runner the HTTPS fetch helper connected
-      # to zlib.net and read no response, under the seed, while every other
-      # platform fetched in seconds. The seed-built helper is the lane's; the
-      # release-built one carries this tree's std.tls trace. Evidence only.
-      - name: Diagnose HTTPS fetch (test channel)
-        if: inputs.channel == 'test'
-        continue-on-error: true
-        env:
-          WITH_TLS_TRACE: "1"
-        run: |
-          mkdir -p out/fetch-diag
-          for who in seed release; do
-            if [ "$who" = seed ]; then c=./src/main.exe; else c=./out/release/bin/with.exe; fi
-            "$c" build build/https_fetch.with -o "out/fetch-diag/https_fetch_$who.exe" > "out/fetch-diag/compile_$who.log" 2>&1 || true
-            for url in https://zlib.net/fossils/zlib-1.3.2.tar.gz https://github.com/withlang-dev/with/releases/download/seed-windows-aarch64/with-windows-aarch64.exe.sha256; do
-              name=$(basename "$url")
-              timeout 120 "out/fetch-diag/https_fetch_$who.exe" --probe "$url" > "out/fetch-diag/probe_${who}_$name.log" 2>&1 || echo "probe rc=$?" >> "out/fetch-diag/probe_${who}_$name.log"
-              timeout 240 "out/fetch-diag/https_fetch_$who.exe" "$url" "out/fetch-diag/$name.$who" > "out/fetch-diag/fetch_${who}_$name.log" 2>&1 || echo "fetch rc=$?" >> "out/fetch-diag/fetch_${who}_$name.log"
-              ls -l "out/fetch-diag/$name.$who" >> "out/fetch-diag/fetch_${who}_$name.log" 2>&1 || true
-            done
-          done
-          ./src/main.exe run test/behavior/behav_crypto_kats.with > out/fetch-diag/crypto_kats_seed.log 2>&1 || echo "rc=$?" >> out/fetch-diag/crypto_kats_seed.log
-          ./out/release/bin/with.exe run test/behavior/behav_crypto_kats.with > out/fetch-diag/crypto_kats_release.log 2>&1 || echo "rc=$?" >> out/fetch-diag/crypto_kats_release.log
-          rm -f out/fetch-diag/*.seed out/fetch-diag/*.release
-
-      - name: Preserve HTTPS fetch diagnostics (test channel)
-        if: inputs.channel == 'test'
-        uses: actions/upload-artifact@v4
+      - name: Bootstrap verified windows-aarch64 seed
+        uses: ./.github/actions/bootstrap-seed
         with:
-          name: fetch-diagnostics-${{ github.job }}
-          path: out/fetch-diag/
-          if-no-files-found: ignore
-          retention-days: 7
+          output: src/main.exe
 
-      - name: Verify fixpoint
-        run: ./src/main.exe build :fixpoint
+      - name: Verify bootstrap seed version
+        run: ./src/main.exe version
 
-      - name: WebAssembly fixtures
-        run: ./src/main.exe build :wasm-tests
-
-      - name: Green battery (build :test)
-        # last-green requires the test-green evidence `:test` records; driven
-        # with the seed as the selfhost lane does.
-        # Seed-bound (#3031), deleted with the seed pin that carries
-        # build_graph_test_window_for: the pinned seed's driver lets a
-        # critical-path lane run 32 tests at once; a driver handed a
-        # jobserver names no critical lane (see selfhost-windows.yml).
+      - name: Build, fixpoint, full battery, and record last-green (build :release-pre-uat)
+        env:
+          WITH_TEST_FULL: "1"
         run: |
           mkdir -p out/.ci-jobserver
           export WITH_BUILD_JOBSERVER="$(cygpath -m "$PWD/out/.ci-jobserver")"
           export WITH_BUILD_JOBSERVER_SLOTS=6
-          ./src/main.exe build :test
+          ./src/main.exe build :release-pre-uat
 
       # A red battery leaves its evidence on the runner: the per-test captures
       # and the complexity rows are what a fix needs (D137: a red run is filed
@@ -1584,23 +1334,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Record last-green (the release UAT gate reads it)
-        run: ./src/main.exe build :last-green-record
-
-      - name: Provide software OpenGL (Mesa llvmpipe, arm64)
-        # As on windows-x86_64: the spiral UAT places this opengl32.dll beside
-        # the program it builds (WITH_UAT_OPENGL32_DLL). Pinned arm64 llvmpipe
-        # build from mmozeiko/build-mesa.
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/mesa-llvmpipe-arm64-26.2.2.7z"
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$archive" \
-            "https://github.com/mmozeiko/build-mesa/releases/download/26.2.2/mesa-llvmpipe-arm64-26.2.2.7z"
-          printf '%s  %s\n' "bd1c00a49504b3efe20037cf29fa437380cfb5cbe73f196272624b94938330f1" "$archive" | sha256sum -c -
-          mkdir -p out/uat-mesa
-          7z x -y -oout/uat-mesa "$archive" opengl32.dll > /dev/null
-          test -f out/uat-mesa/opengl32.dll
-          echo "WITH_UAT_OPENGL32_DLL=out/uat-mesa/opengl32.dll" >> "$GITHUB_ENV"
+      - name: Restore C package source build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/with/c-builds
+          key: with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-${{ github.sha }}
+          restore-keys: |
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler/ConanClient.with', 'src/compiler/RecipeInterp.with', 'registry/**', 'sdk.lock') }}-
+            with-c-builds-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Release UAT
         # Driven by the seed, not the rebuilt binary: the UAT tests the
@@ -1608,6 +1349,8 @@ jobs:
         # it, and its `build` dependency relinks out/release/bin/with.exe on
         # every invocation (#1157) — Windows cannot replace a running
         # executable ("could not rename out/release/bin/with.exe.tmp").
+        env:
+          WITH_TEST_FULL: "1"
         run: ./src/main.exe build :release-uat
 
       - name: Fetch native hang capture tool (test channel)
@@ -1635,14 +1378,6 @@ jobs:
           WITH_PROFILE: '1'
         run: ../../../procdump/procdump64a.exe -accepteula -mm -n 3 -s 15 -x ../../../package-dumps/libcurl ../../../release/bin/with.exe check src/main.with
 
-      - name: Inspect spiral DLL integrity (test channel)
-        if: ${{ failure() && inputs.channel == 'test' }}
-        continue-on-error: true
-        run: |
-          sha256sum "$WITH_UAT_OPENGL32_DLL" out/uat/raylib_spiral_windows/tmp/out/bin/opengl32.dll
-          "$LLVM_PREFIX/bin/llvm-readobj.exe" --file-headers "$WITH_UAT_OPENGL32_DLL" out/uat/raylib_spiral_windows/tmp/out/bin/opengl32.dll
-          ls -l out/uat/raylib_spiral_windows/tmp/out/bin
-
       - name: Preserve native package failure evidence (test channel)
         if: ${{ failure() && inputs.channel == 'test' }}
         uses: actions/upload-artifact@v4
@@ -1653,7 +1388,6 @@ jobs:
             out/package-dumps
             out/release/bin/with.exe
             out/release/bin/*.pdb
-            out/uat/raylib_spiral_windows/tmp/out/bin/opengl32.dll
 
       # A red release UAT leaves its evidence in out/uat/<scenario>/step-N.*
       # and out/release-uat/; the log carries one line per scenario (the
@@ -1667,6 +1401,11 @@ jobs:
           path: |
             out/uat/**/step-*.stdout
             out/uat/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/step-*.stdout
+            out/battery-uat-full/scenarios/**/step-*.stderr
+            out/battery-uat-full/scenarios/**/cross-*.stdout
+            out/battery-uat-full/scenarios/**/cross-*.stderr
+            out/battery-uat-full/scenarios/**/uat.stdout
             out/release-uat/
           if-no-files-found: ignore
           retention-days: 7

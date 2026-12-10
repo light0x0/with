@@ -1,0 +1,20 @@
+//! expect-check-fail: returned ephemeral value may outlive its origin
+
+use std.task
+
+type Res { name: str }
+impl Drop for Res:
+    move fn drop(): ()
+
+fn make_task() -> Task[str]:
+    var ks: List[Res] = []
+    ks.push(Res { name: f"alpha-{1}" })
+    ks.push(Res { name: f"beta-{2}" })
+    let vs = [10, 20]
+    let got = ks.iter().zip(vs.iter()) |> collect[List]()
+    async:
+        got[0].0.name.to_owned()
+
+fn main:
+    let t = make_task()
+    print(t.await)

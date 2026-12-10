@@ -1,5 +1,6 @@
 // Type tags shared by semantic analysis and the frozen MIR type tables.
 // Keep this vocabulary independent of the semantic-analysis driver.
+use compiler.foundation.Ids.TypeId
 enum TypeKind: i32:
     TY_ERR = 0
     TY_INT = 1
@@ -43,8 +44,6 @@ enum TypeKind: i32:
     // TypeLayout). Opaque to With code; Copy; zero-valid; passed by pointer
     // (`*mut c_jmp_buf`) to `setjmp` and `longjmp`.
     TY_JMP_BUF = 25
-
-pub type TypeId = i32
 
 // §4.3d (D78): the vector operation Sema decided for a node
 // (Sema.vector_ops); MirLower lowers it and never re-derives it.
@@ -153,7 +152,6 @@ enum MirIntrinsic: i32:
     CLZ
     CTZ
     BITREVERSE
-    ABS
     ASM
     MULTI_INDEX
     MULTI_INDEX_SET
@@ -257,6 +255,9 @@ enum MirIntrinsic: i32:
     // so no ordinal above moves.
     LIST_MAKE_UNIQUE
     MAP_MAKE_UNIQUE
+    // #3803: structural MIR temporary-buffer reuse on dead uniquely-owned Lists.
+    LIST_CAN_STEAL
+    LIST_STEAL
 
 // Copy: MirIntrinsic is a lightweight integer tag passed by value, stored in
 // List/HashMap, and compared throughout MIR lowering and codegen.
@@ -304,6 +305,8 @@ enum MethodLowering: i32:
     // D119 (§13.3): `shape()` on a fixed array or a List of fixed rows —
     // the dimensions, outermost first, as a `[isize; k]`.
     SeqShape
+    // §11.4: built-in `Clone for &T` matched at Step 1 on `&&T` (`*value`).
+    ViewClone
 
 impl Copy for MethodLowering
 
@@ -322,5 +325,9 @@ enum StdGeneric: i32:
     Receiver
     Atomic
     SlotMap
+    ListIter
+    ListIntoIter
+    IterAsGen
+    AdaptedIter
 
 impl Copy for StdGeneric

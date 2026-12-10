@@ -1,0 +1,18 @@
+//! expect-check-fail: type 'List[f64]' does not implement trait 'FromIter[i32]'
+//! expect-check-fail: type 'List[i64]' does not implement trait 'FromIter[i32]'
+//! expect-check-fail: type 'HashSet[str]' does not implement trait 'FromIter[i32]'
+//! expect-check-fail: type 'BTreeSet[str]' does not implement trait 'FromIter[i32]'
+//! expect-check-fail: type 'HashMap[str, f64]' does not implement trait 'FromIter[(str, i32)]'
+//! expect-check-fail: type 'BTreeMap[str, f64]' does not implement trait 'FromIter[(str, i32)]'
+
+use std.collections.{HashSet, HashMap, BTreeSet, BTreeMap}
+
+fn main:
+    let xs: List[i32] = [1, 2, 3]
+    let _a = xs.iter() |> collect[List[f64]]()
+    let _b = xs.iter().collect[List[i64]]()
+    let _c = xs.iter() |> collect[HashSet[str]]()
+    let _d = xs.iter() |> collect[BTreeSet[str]]()
+    let pairs: List[(str, i32)] = [("a", 1), ("b", 2)]
+    let _e = pairs.iter() |> collect[HashMap[str, f64]]()
+    let _f = pairs.iter() |> collect[BTreeMap[str, f64]]()

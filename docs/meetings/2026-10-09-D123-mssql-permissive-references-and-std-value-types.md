@@ -1,7 +1,8 @@
 # D123 — std.mssql may read and port from permissive TDS drivers, recorded in `THIRD_PARTY` from day one; `Decimal`, the date and time types and `Guid` are std types, `Decimal` over a real `i128`
 
 **Date:** 2026-10-09. **Status:** ruled (Eric Hartford). Answers the two
-open questions in `docs/proposals/mssql.md` and `docs/proposals/tds.md`.
+open questions in `docs/proposals/mssql.md` and `docs/proposals/tds.md`
+(since merged into one plan, `docs/proposals/future-stdlib-mssql.md`).
 No specification text changes: both answers govern the proposals and the
 std modules they add, whose spec text comes with each module.
 
@@ -66,7 +67,7 @@ in size, so it's worth getting that answer before the phases are fixed."
 - Value types: `std.decimal`, `std.time` (`Date`, `Time` to 100 ns,
   `DateTime`, `DateTimeOffset` with a fixed offset, no zones) and
   `std.guid` (canonical RFC 9562 byte order). Phase 2 of std.mssql waits on
-  them, and `Decimal` waits on `i128` (`docs/proposals/i128.md`); no
+  them, and `Decimal` waits on `i128` (`docs/completed/i128.md`); no
   two-word stand-in is built. The mixed-endian `uniqueidentifier`
   conversion lives only in the TDS data-types module.
 - Scope: the phases are fixed only after the customer says which login

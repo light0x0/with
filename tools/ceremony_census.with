@@ -99,20 +99,56 @@ fn corpus_dirs(listing: &List[str]) -> List[str]:
         if path.ends_with("/corpus.stamp"): generated.push(path.slice(0, path.len() - "corpus.stamp".len()))
     generated
 
-fn git_listing(args: &List[str], out_name: &str) -> List[str]:
+fn try_git_listing(args: &List[str], out_name: &str) -> Option[List[str]]:
     let done = run_to_files_in(".", args, f"out/ceremony-{out_name}.txt", f"out/ceremony-{out_name}.err")
-    if done.code != 0:
-        eprint("ceremony-census: git listing failed")
-        exit_code(2)
+    if done.code != 0: return None
     (read_file(f"out/ceremony-{out_name}.txt") ?? "").split("\n")
 
-fn tracked_files() -> List[str]:
-    let listing = git_listing(&["git", "ls-files"], "ls")
-    let generated = corpus_dirs(&listing)
-    let files = []
-    for path in listing:
-        if counted(path) and not under_any(path, generated): files.push(path)
-    files
+fn git_listing(args: &List[str], out_name: &str) -> List[str]:
+    match try_git_listing(args, out_name):
+        Some(lines) => lines
+        None =>
+            eprint("ceremony-census: git listing failed")
+            exit_code(2)
+
+trait CcFsOk:
+    fn cc_fs_ok(self: &Self) -> bool
+
+impl CcFsOk for i32:
+    fn cc_fs_ok() -> bool: self == 0
+
+impl[T, E] CcFsOk for Result[T, E]:
+    fn cc_fs_ok() -> bool: self.is_ok()
+
+trait CcFsText:
+    fn cc_fs_text(self: &Self) -> str
+
+impl CcFsText for str:
+    fn cc_fs_text() -> str: self.to_owned()
+
+impl[E] CcFsText for Result[str, E]:
+    fn cc_fs_text() -> str:
+        match self:
+            Ok(s) => s.to_owned()
+            Err(_) => ""
+
+// #1915: walk the counted source trees directly when `git` is not installed
+// (e.g. a clean Windows VM or source archive), skipping build/dependency scratch.
+fn walk_repo_files() -> List[str]:
+    let listing = []
+    if file_exists("build.with"): listing.push("build.with")
+    for root in ["src", "lib", "rt", "tools", "build", "examples"]:
+        for raw in list_files_text(root).cc_fs_text().split("\n"):
+            if raw.len() == 0: continue
+            let path = raw.replace("\\", "/")
+            if path.contains("/.with/") or path.contains("/out/"): continue
+            listing.push(path)
+    listing
+
+fn repo_listing() -> List[str]:
+    match try_git_listing(&["git", "ls-files"], "ls"):
+        Some(lines) => lines
+        None => walk_repo_files()
 
 // The counted files a change touches: (before_path, after_path) pairs against
 // `rev` (with rename detection so `git mv` compares against the old path
@@ -139,9 +175,19 @@ fn changed_counted_pairs(rev: &str) -> List[(str, str)]:
             pairs.push((path, path))
     pairs
 
-fn changed_counted_files(rev: &str) -> List[str]:
+fn try_changed_counted_files(rev: &str) -> Option[List[str]]:
+    let diff_argv = ["git", "diff", "--name-status", "-M", rev, "--"]
+    let diff = match try_git_listing(&diff_argv, "diff"):
+        Some(lines) => lines
+        None => return None
     let files = []
-    for (_, path) in changed_counted_pairs(rev): files.push(path)
+    for line in diff:
+        let cols = line.split("\t")
+        if cols.len() < 2: continue
+        let status = cols[0]
+        if status.starts_with("D"): continue
+        let new_path = if (status.starts_with("R") or status.starts_with("C")) and cols.len() >= 3: cols[2] else: cols[1]
+        if counted(new_path) and not files.contains(new_path): files.push(new_path)
     files
 
 // The text of `path` at `rev`, "" when it did not exist there.
@@ -256,6 +302,22 @@ fn typed_sites(compiler: &str) -> str:
         exit_code(2)
     read_file("out/ceremony-typed.txt") ?? ""
 
+fn typed_sites_from_file(path: &str) -> str:
+    let raw = read_file(path) ?? ""
+    if not raw.contains("=== ceremony-sites ==="):
+        return raw
+    let out = List[str].with_capacity(0)
+    var in_section = false
+    for line in raw.split("\n"):
+        if line == "=== ceremony-sites ===":
+            in_section = true
+            continue
+        if in_section:
+            if line.starts_with("=== ") and line.ends_with(" ==="):
+                break
+            out.push(line.to_owned())
+    out.join("\n")
+
 // One typed site: its count's key (`pattern<TAB>area`), where it is, and
 // the text of its line.
 type Site { key: str, path: str, line: i64, text: str }
@@ -281,7 +343,7 @@ fn report_new_sites(key: &str, sites: &List[Site], bar_file: &str):
             let id = f"{cols[3]}\t{cols[4]}"
             known.insert(id, (known.get(id) ?? 0) + 1)
     if not bar_has_sites: return
-    let changed = changed_counted_files("origin/main")
+    let changed = try_changed_counted_files("origin/main")
     for site in sites:
         if site.key != key: continue
         let id = f"{site.path}\t{site.text}"
@@ -289,7 +351,9 @@ fn report_new_sites(key: &str, sites: &List[Site], bar_file: &str):
         if left > 0:
             known.insert(id, left - 1)
             continue
-        let why = if changed.contains(site.path): "" else: " (this file is unchanged: the line is measured for the first time, because the tree now instantiates the generic body it is in)"
+        let why = match changed:
+            Some(files) => if files.contains(site.path): "" else: " (this file is unchanged: the line is measured for the first time, because the tree now instantiates the generic body it is in)"
+            None => ""
         eprint(f"ceremony-census:   {site.path}:{site.line}: {site.text}{why}")
 
 fn read_counts(path: &str) -> HashMap[str, i64]:
@@ -316,6 +380,7 @@ fn main:
     var sites_of = ""
     var diff_rev = ""
     var compiler = "out/release/bin/with"
+    var typed_sites_file = ""
     var lexical_only = false
     var i = 1
     while i < argv.len():
@@ -330,6 +395,9 @@ fn main:
             diff_rev = argv[i]
         else if argv[i] == "--lexical":
             lexical_only = true
+        else if argv[i] == "--typed-sites" and i + 1 < argv.len():
+            i = i + 1
+            typed_sites_file = argv[i]
         else if argv[i] == "--compiler" and i + 1 < argv.len():
             i = i + 1
             compiler = argv[i]
@@ -358,19 +426,21 @@ fn main:
         if rose > 0: exit_code(1)
         print(f"ceremony-census: diff ok ({files.len()} counted files changed vs {diff_rev}; lexical patterns only)")
         return
-    let typed = if lexical_only: "" else: typed_sites(compiler)
+    let typed = if lexical_only: "" else if typed_sites_file.len() > 0: typed_sites_from_file(typed_sites_file) else: typed_sites(compiler)
     if sites_of.len() > 0:
         for line in typed.split("\n"):
             if line.starts_with(sites_of ++ "\t"): print(line)
         return
+    let listing = repo_listing()
+    let generated = corpus_dirs(listing)
     var census = Census { counts: BTreeMap.new() }
-    for path in tracked_files(): census.count_lexical(path)
+    for path in listing:
+        if counted(path) and not under_any(path, generated): census.count_lexical(path)
     // D112 holds for typed sites too: a corpus is generated code. Without
     // this the count depended on the compiler that recorded it: a release
     // binary links the corpora as .wo bundles and never checks their source,
     // a :dev stage1 checks it and counted 40 corpus sites of
     // some-at-option-demand under lib.
-    let generated = corpus_dirs(&git_listing(&["git", "ls-files"], "ls"))
     // #3452: a typed site is recorded with its line's text, so a rise names
     // the lines the bar did not have. A generic body is typed only where
     // some instance exists, so a count can rise through a call elsewhere:
@@ -391,7 +461,7 @@ fn main:
         for (key, n) in census.counts: out.push_str(f"{key}\t{n}\n")
         // The sites follow the counts, five columns to the counts' three.
         for site in sites: out.push_str(f"site\t{site.key}\t{site.path}\t{site.text}\n")
-        if write_file(record_bar_to, out.to_str()) != 0:
+        if not write_file(record_bar_to, out.to_str()).cc_fs_ok():
             eprint(f"ceremony-census: could not write {record_bar_to}")
             exit_code(2)
         print(f"ceremony-census: wrote the bar to {record_bar_to} ({census.counts.len()} counts)")

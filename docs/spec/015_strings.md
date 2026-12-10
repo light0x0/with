@@ -12,6 +12,35 @@
 That's it. `str` for owning, `&str` for borrowing. Everything else
 is an implementation detail or FFI-specific.
 
+**UTF-8 invariant (D274):** Every `str` and `&str` holds valid UTF-8
+(RFC 3629: no overlong encodings, no UTF-16 surrogates U+D800–U+DFFF, no code
+points above U+10FFFF, no truncated or stray continuation bytes). Safe With
+code cannot construct an invalid-UTF-8 `str` or `&str`. Operations that produce
+a `str` from valid text (literals, f-strings, `++`, `join`, `collect[str]()`
+over `str`/`&str` via `impl FromIter[str] for str`, §13.2b) preserve the
+invariant without runtime re-validation; `str` does **not** implement
+`FromIter[u8]` or `FromIter[u32]`. Operations that enter `str` from arbitrary
+bytes (`[]u8`, `List[u8]`, `CStr`, foreign C strings) spell the encoding
+boundary explicitly:
+
+- `str.from_utf8(bytes: []u8) -> Result[str, Utf8Error]` validates RFC 3629
+  UTF-8 and copies into an owned `str`, or returns `Err(.InvalidAt(offset))`
+  naming the first ill-formed byte.
+- `str.from_utf8_view(bytes: []u8) -> Result[&str, Utf8Error] from bytes`
+  validates RFC 3629 UTF-8 and returns a zero-copy `&str` view tied to
+  `bytes`, or `Err(.InvalidAt(offset))`.
+- `str.from_utf8_lossy(bytes: []u8) -> str` explicitly replaces each
+  ill-formed sequence with U+FFFD into an owned `str`.
+- `StringBuilder` and `FixedString[N]` preserve UTF-8 inductively through
+  `push_str(s: &str)`, `push_char(cp: u32)` (UTF-8-encodes a Unicode scalar
+  `0..=0x10FFFF` excluding surrogates `0xD800..=0xDFFF`, panicking on
+  non-scalars; on `FixedString[N]`, returns `false` without partial writes when
+  capacity would be exceeded), and `try_push_char(cp: u32) -> bool` (returns
+  `false` without mutating on non-scalar values, or on overflow for
+  `FixedString[N]`), so `StringBuilder.to_str() -> str` and
+  `FixedString.as_view() -> &str` remain infallible without re-validation.
+- Raw byte buffers without a UTF-8 guarantee use `List[u8]` / `[]u8`.
+
 ```
 type User { name: str, email: str }    // owned strings in structs
 fn greet(name: &str): print(f"Hello, {name}")  // borrowed for reading
@@ -47,7 +76,24 @@ fn greet(name: &str): ...   // parameter context: callers can pass &str
 | `CStr` | NUL-terminated C string view (FFI only) |
 | `CString` | Owned NUL-terminated C string (FFI only) |
 
-*§15.2 Conversions moved to `docs/spec/stdlib/string-conversions.md`.*
+### 15.2 Conversions
+
+| From | To | How |
+|------|----|-----|
+| `str` | `&str` | auto-borrow or `.as_view()` |
+| `&str` | `str` | `.to_owned()` (allocates) |
+| `"literal"` | `str` | direct (default) |
+| `"literal"` | `&str` | when type context is `&str`, zero-cost static ref |
+| `str` | `CString` | `.to_cstring()` (appends NUL) |
+| `CString` | `CStr` | `.as_cstr()` |
+| `CStr` | `CString` | `.to_owned()` (allocates raw NUL-terminated copy) |
+| `CStr` | `[]u8` | `.as_bytes()` (borrows bytes before NUL) |
+| `CStr` | `Result[&str, Utf8Error]` | `.to_str()` (validates UTF-8) |
+| `CStr` | `str` | `.to_str_lossy()` (replaces ill-formed UTF-8 with `U+FFFD`) |
+| `str` / `&str` | `[]u8` | implicit at `[]u8` demand (§3.8), `s as []u8`, or `.as_bytes()` (infallible zero-copy view) |
+| `[]u8` | `Result[str, Utf8Error]` | `str.from_utf8(bytes)` (validates UTF-8, owned; `bytes as str` is a compile error, D204) |
+| `[]u8` | `Result[&str, Utf8Error]` | `str.from_utf8_view(bytes)` (validates UTF-8, zero-copy) |
+| `[]u8` | `str` | `str.from_utf8_lossy(bytes)` (replaces ill-formed UTF-8 with `U+FFFD`) |
 
 ### 15.3 String Literals
 
@@ -117,10 +163,20 @@ puts(name.as_cstr().ptr)
 `c"..."` does not support string interpolation. For dynamic C
 strings, construct a `CString` from an owned `str`.
 
+**String literal escapes and UTF-8 validation (§29.7):** String literals
+(`"..."`, `f"..."`, `"""..."""`, `r"..."`) are validated as well-formed UTF-8
+at compile time. `\x00` through `\x7F` (ASCII) and Unicode scalar escapes
+`\u{H...}` (1–6 hex digits, excluding surrogates and values above `U+10FFFF`)
+are accepted; `\x80` through `\xFF` is a compile-time error in `str` literals
+(use `\u{...}`, a byte array `[0x80u8, ...]`, or `c"..."`). C-string literals
+(`c"..."`) accept both `\x00`–`\xFF` raw bytes and `\u{H...}`.
+
 `CStr` makes no UTF-8 claim. Its conversions to With text are explicit:
-`to_str()` validates and returns an error on invalid UTF-8, `to_str_lossy()`
-repairs, and `to_owned()` allocates an owned copy. No `CStr` becomes a `str`
-silently.
+`to_str()` validates UTF-8 and returns `Result[&str, Utf8Error]`, and
+`to_str_lossy()` repairs ill-formed sequences into an owned `str`. `to_owned()`
+copies the NUL-terminated bytes into an owned `CString` without claiming UTF-8,
+and `as_bytes()` views the bytes before the NUL as `[]u8`. No `CStr` becomes a
+`str` silently. (An owned validated `str` is `cstr.to_str()?.to_owned()`.)
 
 ### 15.4 Formatted String Interpolation (F-Strings)
 
@@ -400,7 +456,8 @@ let n: i32 = line.parse() ?? 0    // None on bad text
 A type is not called with text and is not a pipeline stage:
 `i32("42")` and `"42" |> i32` are errors that name `"42" as i32`.
 No type argument is written on `parse`: `text.parse[i32]()` is an
-error that names `text as i32`.
+error that names `text as i32` (explicitly excluded from §11.2b so
+`as` remains the single explicit-target spelling for text conversion).
 
 **The whole text is the value.** Nothing is trimmed and nothing is
 left over: `" 42" as i32` and `"42abc" as i32` fail. A value the
@@ -450,6 +507,132 @@ Text too long to print whole is cut short in the message.
 The integer and floating-point types implement `Parse`. A program's
 type does by `impl Parse for T`.
 
-*§15.7 Output Functions moved to `docs/spec/stdlib/output-functions.md`.*
+### 15.6 Text from Raw Bytes
 
-*§15.8 Regular Expressions moved to `docs/spec/stdlib/regular-expressions.md`.*
+Raw bytes (`[]u8`, `[]mut u8`, `List[u8]`, `[u8; N]`) carry no UTF-8 guarantee
+and do not convert with `as` (D204): `bytes as str` is a compile-time error
+that names `str.from_utf8`, `str.from_utf8_view`, and `str.from_utf8_lossy`.
+Decoding is always explicit:
+
+- `str.from_utf8(bytes: []u8) -> Result[str, Utf8Error]` validates UTF-8 and
+  returns an owned `str`, or `Err(.InvalidAt(offset))`.
+- `str.from_utf8_view(bytes: []u8) -> Result[&str, Utf8Error]` validates UTF-8
+  and borrows `bytes` as `&str` without copying.
+- `str.from_utf8_lossy(bytes: []u8) -> str` replaces every ill-formed sequence
+  with `U+FFFD` into an owned `str`.
+
+### 15.7 Output Functions
+
+Four output functions. `print` and `eprint` append a newline.
+`write` and `ewrite` do not.
+
+| Function | Target | Newline |
+|----------|--------|---------|
+| `print(s)` | stdout | Always |
+| `eprint(s)` | stderr | Always |
+| `write(s)` | stdout | Never |
+| `ewrite(s)` | stderr | Never |
+
+```
+print("hello")               // stdout: hello\n
+print(f"count: {n}")         // stdout: count: 42\n
+eprint("warning: not found") // stderr: warning: not found\n
+write("loading...")           // stdout: loading... (no newline)
+write(f"\r{pct}%")           // overwrite current line
+ewrite("progress: ")          // stderr, no newline
+```
+
+All four take a single `str` argument. Formatting is done via
+f-strings, not via the output function itself. There are no format
+arguments, no varargs, no separator or end parameters.
+
+```
+let name = "alice"
+let score = 42
+print(f"{name}: {score}")    // alice: 42\n
+
+// Multiple values: use f-strings, not multiple arguments
+print(f"{x} {y} {z}")       // not print(x, y, z)
+```
+
+**`println` and `eprintln` do not exist.** `print` and `eprint`
+always append a newline. Use `write` when raw output without a
+newline is needed.
+
+**Design rationale:**
+- The overwhelmingly common case is line-terminated output
+- Forgetting a newline produces garbled terminal output; forgetting
+  to suppress one is harmless
+- The `ln` suffix is visual noise on nearly every print call
+- F-strings handle all formatting — no need for `sep`/`end` parameters
+- `write`/`ewrite` are the explicit opt-in for no-newline output
+  (progress bars, prompts, terminal control)
+
+### 15.8 Regular Expressions
+
+Regular expressions are first-class language surface, not a
+CLI-only feature. (The one-liner behavior in §18.5b.6 is this
+section applied to generated entry sources.)
+
+**Regex literals.** `/pattern/flags` is a literal of type `Regex`
+(`std.regex`):
+
+```
+let r = /hello/i
+r.is_match("HELLO")                  // true
+let words = /\w+/g
+```
+
+Flags: `g` (global), `i` (case-insensitive), `m` (multi-line),
+`s` (dot matches newline), `x` (extended), `U` (ungreedy). An unknown
+flag is a compile-time error. `u` is retired and refused: it asked for
+what every pattern now does.
+The pattern syntax is owned by `std.regex` (a PCRE2-derived engine),
+which also defines the `Regex`, `Match` and `Captures` API: `compile`,
+`compile_flags`, `is_match`, `find`, `find_all`, `captures`, `replace`, ...
+
+**A pattern matches characters (D278).** A `str` is UTF-8 (§15.1), so a
+regular expression matches Unicode scalar values, never bytes. `.` and a
+character class match one whole character. `\w`, `\d`, `\s`, `\b` and
+case-insensitive matching follow Unicode; `(?a)` in a pattern restricts
+them to ASCII. A match begins and ends on a character boundary, and so
+does the step past an empty match. A start offset inside a character is a
+panic, as it is for a slice. A match the engine abandons (a match or depth
+limit) is a panic, never "no match".
+
+**Match operators.** `=~` (matches) and `!~` (does not match) test a
+`str` against a `Regex`:
+
+```
+if line =~ /error/: alert(line)
+if line !~ /debug/: keep(line)
+```
+
+Both produce `bool`. They sit at precedence level 3 with `==`/`in`
+(§9.9) and are non-associative. The right operand may be a regex
+literal or any `Regex` value.
+
+**Capture bindings.** When the condition of an `if` (or a clause of
+a chained `if let`, §9.7) is a **direct positive** match whose right
+side is a regex literal, the captures bind in the success branch:
+`$0` (whole match), `$1`..`$N` (numbered groups), and `$name` (named
+groups, declared `(?<name>...)`):
+
+```
+if line =~ /status=(\d+)/:
+    print($1)                         // scoped to this branch
+
+if line =~ /^\[(?<level>ERROR|WARN)\]\s+(?<msg>.*)$/:
+    log(f"{$level}: {$msg}")
+```
+
+This is a refutable-binding condition form, like `if let`: the
+bindings exist only where the match succeeded. The `$` sigil keeps
+captures in their own namespace — they can never collide with the
+no-shadowing rule (§29.8). `!~` and compound boolean conditions do
+not create capture bindings (nest the logic when combining capture
+use with other conditions). For everything else — iteration over
+matches, replacement, splitting — use the `std.regex` API
+explicitly.
+
+---

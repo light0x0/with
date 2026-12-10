@@ -47,11 +47,6 @@ jobs:
     timeout-minutes: 180
     env:
       LLVM_VER: "22.1.6"
-      # Native x86_64 host bootstrap seed (matches selfhost-linux CI).
-      WITH_SEED_REPO: withlang-dev/with
-      WITH_SEED_VERSION: nightly-20261202-46809208684-1-2eebc0002979
-      WITH_SEED_ASSET: with-linux-x86_64
-      WITH_SEED_SHA256: b84add36c379019321a5ff1ca46e0ef0b33c5a02625120280b157a83067b35cc
       # Native x86_64 host LLVM SDK (drives the host bootstrap link). The
       # canonical sdk.lock pin, as selfhost-linux CI fetches it: the v0.15.1
       # .tar.zst SDK predates the sysroot-carrying layout and has no
@@ -64,13 +59,13 @@ jobs:
       # workflow. Extracts to src-tree/.deps/llvm-22.1.6-windows-aarch64-msvc/ (the
       # top-level dir inside the tarball already matches build.with's expected
       # prefix — no rename).
-      CROSS_SDK_TAG: sdk-windows-aarch64
+      CROSS_SDK_TAG: nightly-sdk-20261210-ac58980d029d
       CROSS_SDK_ASSET: with-llvm-sdk-22.1.6-windows-aarch64.tar.gz
-      CROSS_SDK_SHA256: f137ee12d0f55348da94e5e55b4ee43ef60e4a1788f23156f93f9d4f645454ee
+      CROSS_SDK_SHA256: 12014727b66e70b548f98880092d8476765b0217f4511916ea31fb1a2249d191
       # Cross target.
       CROSS_TRIPLE: aarch64-pc-windows-msvc
       # xwin: MSVC CRT + Windows SDK (ucrt/um) arm64 import libraries.
-      XWIN_VERSION: "0.9.0"
+      XWIN_VERSION: "0.10.0"
       # Published seed asset.
       SEED_RELEASE_TAG: seed-windows-aarch64
       SEED_ASSET: with-windows-aarch64.exe
@@ -220,15 +215,18 @@ jobs:
           [ -n "$xml2" ] || echo "no system libxml2.so.2; the SDK lld runs without the alias"
           [ -z "$xml2" ] || ln -sf "$xml2" .link-shim/libxml2.so.16
           LD_LIBRARY_PATH="$PWD/.link-shim:${LD_LIBRARY_PATH:-}" "$LLVM_PREFIX/bin/ld.lld" --version
+          echo "$PWD/.link-shim" >> "$GITHUB_PATH"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$PWD/.link-shim:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Bootstrap host seed
-        run: |
-          set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o with-seed \
-            "https://github.com/$WITH_SEED_REPO/releases/download/$WITH_SEED_VERSION/$WITH_SEED_ASSET"
-          printf '%s  %s\n' "$WITH_SEED_SHA256" with-seed | sha256sum -c -
-          chmod +x with-seed
-          LD_LIBRARY_PATH="$PWD/.link-shim:${LD_LIBRARY_PATH:-}" ./with-seed version
+        uses: ./src-tree/.github/actions/bootstrap-seed
+        with:
+          working-directory: src-tree
+          output: ../with-seed
+
+      - name: Verify bootstrap seed version
+        run: LD_LIBRARY_PATH="$PWD/.link-shim:${LD_LIBRARY_PATH:-}" ./with-seed version
 
       - name: Build native host compiler (seed -> stage1 -> stage2 -> final)
         working-directory: src-tree
@@ -242,46 +240,17 @@ jobs:
           test -x out/release/bin/with || { echo "native release compiler not produced"; exit 1; }
           out/release/bin/with version
 
-      - name: Build windows-aarch64 cross runtime/bridge objects (:cross-rt-windows-aarch64)
+      - name: Cross-build stamped windows-aarch64 compiler (:cross-winarm-compiler)
         working-directory: src-tree
         env:
-          # The freshly built compiler, not the downloaded seed: the embed
-          # action (EmbedObjectFiles, src/BuildGraphOps.with) runs inside whichever
-          # driver executes this target, and the seed's list of platform slots
-          # is the seed's, not this tree's -- with the v0.15.2.0 seed the cross
-          # link failed on with_embedded_rt_linux_aarch64_o_start even after
-          # the source carried the slot. The next step already uses this binary.
-          WITH: ${{ github.workspace }}/src-tree/out/release/bin/with
+          WITH: ${{ github.workspace }}/with-seed
         run: |
           set -euo pipefail
           export PATH="$GITHUB_WORKSPACE/.link-shim:$LLVM_PREFIX/bin:$PATH"
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/.link-shim:${LD_LIBRARY_PATH:-}"
-          "$WITH" build :cross-rt-windows-aarch64
-          d=out/lib/cross/windows_aarch64
-          for f in embedded_objects.o llvm_bridge.o clang_bridge.o llvm_ld.rsp; do
-            test -f "$d/$f" || { echo "missing cross artifact $d/$f"; ls -la "$d" 2>/dev/null; exit 1; }
-          done
-
-      - name: Cross-emit + COFF-link the windows-aarch64 compiler binary
-        working-directory: src-tree
-        run: |
-          set -euo pipefail
-          export PATH="$GITHUB_WORKSPACE/.link-shim:$LLVM_PREFIX/bin:$PATH"
-          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/.link-shim:${LD_LIBRARY_PATH:-}"
-          # out/gen/main.with is the version-stamped CLI entry produced by `with build`;
-          # it `use`s the src/ modules, so the full compiler is compiled in.
-          test -f out/gen/main.with || { echo "out/gen/main.with missing (expected after build)"; exit 1; }
-          # The seed is self-contained: static CRT (libcmt), as the native
-          # compiler link in build/compiler.with. Programs link the DLL runtime
-          # by default (Link.with) because prebuilt Windows libraries expect it.
-          export WITH_WINDOWS_CRT_STATIC=1
-          out/release/bin/with build --target "$CROSS_TRIPLE" \
-            --link-bundle out/wo/windows_aarch64/pcre2 \
-            --link-bundle out/wo/windows_aarch64/zlib \
-            --link-bundle out/wo/windows_aarch64/c_algorithms \
-            --link-bundle out/wo/windows_aarch64/tommyds \
-            out/gen/main.with -O1 \
-            -o "$GITHUB_WORKSPACE/$SEED_ASSET"
+          "$WITH" build :cross-winarm-compiler
+          test -f out/cross/windows_aarch64/bin/with.exe || { echo "cross compiler not produced"; ls -la out/cross/windows_aarch64/bin 2>/dev/null; exit 1; }
+          cp out/cross/windows_aarch64/bin/with.exe "$GITHUB_WORKSPACE/$SEED_ASSET"
 
       - name: Verify cross output is an arm64 PE/COFF image
         run: |

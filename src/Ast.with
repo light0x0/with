@@ -6,6 +6,8 @@
 // This follows a SoA (Struct of Arrays) approach for cache-friendly
 // access and avoids the need for heap-allocated pointer trees.
 
+use compiler.foundation.Ids.Symbol
+use compiler.foundation.Ids.NodeId
 use Span
 use compiler.foundation.Ids.FileId
 use Token
@@ -22,9 +24,7 @@ fn ast_pool_phase_bug(message: &str):
 
 // ── Node kinds ───────────────────────────────────────────────────
 
-pub type NodeId = i32
-
-// FileId is declared as `distinct i32` in src/compiler/foundation/Ids.with (#666 stage 1).
+// FileId, TypeId, Symbol, and NodeId are declared as `distinct i32` in src/compiler/foundation/Ids.with (#666).
 
 enum NodeKind: i32:
     // Declarations
@@ -519,7 +519,7 @@ enum FnFlags: i32:
 // fn_meta flags without affecting existing FnFlags.* parity checks.
 pub const FN_META_REQUIRED_UNIT: i32 = 131072
 pub const FN_PARAM_STRIDE: i32 = 3
-pub const TRAIT_METHOD_STRIDE: i32 = 8
+pub const TRAIT_METHOD_STRIDE: i32 = 12
 pub const TRAIT_METHOD_NAME: i32 = 0
 pub const TRAIT_METHOD_FLAGS: i32 = 1
 pub const TRAIT_METHOD_PARAM_START: i32 = 2
@@ -787,7 +787,7 @@ type AstPoolState {
     // type_bound_arg_nodes, count) triples.
     type_bound_args: List[i32],
     type_bound_arg_nodes: List[i32],
-    fn_meta_map: HashMap[i32, i32, Minted],
+    fn_meta_map: HashMap[i32, isize, Minted],
     // For `x in collection` / `x not in collection` binary nodes: the extra-array
     // index of the pre-reserved `collection.contains(x)` argument. Allocated at
     // parse time because the pool freezes before MIR lowering (#234, §9.9).
@@ -798,17 +798,17 @@ type AstPoolState {
     // pool clones (ComptimeTransform) can copy it deterministically.
     pattern_binding_keys: HashMap[i64, i32, Minted],
     pattern_binding_pairs: List[i64],
-    type_meta_map: HashMap[i32, i32, Minted],
-    pattern_qualifier_map: HashMap[i32, i32, Minted],
-    where_meta_map: HashMap[i32, i32, Minted],
-    impl_type_params_map: HashMap[i32, i32, Minted],
+    type_meta_map: HashMap[i32, isize, Minted],
+    pattern_qualifier_map: HashMap[i32, isize, Minted],
+    where_meta_map: HashMap[i32, isize, Minted],
+    impl_type_params_map: HashMap[i32, isize, Minted],
     impl_target_type_nodes_map: HashMap[i32, i32, Minted],
-    impl_trait_type_args_map: HashMap[i32, i32, Minted],
-    type_bound_args_map: HashMap[i32, i32, Minted],
-    fn_param_pattern_meta_map: HashMap[i32, i32, Minted],
-    for_meta_map: HashMap[i32, i32, Minted],
+    impl_trait_type_args_map: HashMap[i32, isize, Minted],
+    type_bound_args_map: HashMap[i32, isize, Minted],
+    fn_param_pattern_meta_map: HashMap[i32, isize, Minted],
+    for_meta_map: HashMap[i32, isize, Minted],
     for_carrier_alt_map: HashMap[i32, i32, Minted],
-    block_meta_map: HashMap[i32, i32, Minted],
+    block_meta_map: HashMap[i32, isize, Minted],
     fn_param_defaults: HashMap[i64, i32, Minted],
     must_use_type_set: HashMap[i32, i32, Minted],
     no_await_guard_type_set: HashMap[i32, i32, Minted],
@@ -851,32 +851,35 @@ type AstPoolState {
     unsafe_fn_type_nodes: HashMap[i32, i32, Minted],  // NK_TYPE_FN/EXTERN_FN node → 1 if `unsafe fn(...)`
     variadic_fn_type_nodes: HashMap[i32, i32, Minted],  // NK_TYPE_EXTERN_FN node → 1 if `extern "C" fn(A, ...)` (#1832)
     fn_type_mut_masks: HashMap[i32, i32, Minted],       // NK_TYPE_FN or closure node → bit i set when parameter i is `mut` (D218, §3.8a, §9.3)
-    fn_effect_pin_starts: HashMap[i32, i32, Minted],   // fn_node → first entry in fn_effect_pin_*
+    fn_effect_pin_starts: HashMap[i32, isize, Minted],   // fn_node → first entry in fn_effect_pin_*
     fn_effect_pin_counts: HashMap[i32, i32, Minted],   // fn_node → entry count
     fn_effect_pin_params: List[i32],            // param_name_sym
     fn_effect_pin_bits: List[i32],              // effect bitmask
     // §21.1 rule 1 (D39): a function's declared global write set, its
     // checked contract — (module path sym, 0 when the clause names the
     // global in scope; name sym) pairs (Parser.attach_pending_global_writes).
-    fn_global_write_starts: HashMap[i32, i32, Minted],  // fn_node → first entry in fn_global_write_*
+    fn_global_write_starts: HashMap[i32, isize, Minted],  // fn_node → first entry in fn_global_write_*
     fn_global_write_counts: HashMap[i32, i32, Minted],  // fn_node → entry count
     fn_global_write_paths: List[i32],            // module path sym
     fn_global_write_names: List[i32],            // global name sym
     // §21.1 rule 6 (#1903): a function's declared returned-view origins,
     // `-> &T from p, other.G` — (module path sym or 0; name sym) pairs, a
     // parameter (`self` included) or a global (Parser.parse_optional_from_clause).
-    fn_view_origin_starts: HashMap[i32, i32, Minted],   // fn_node → first entry in fn_view_origin_*
+    fn_view_origin_starts: HashMap[i32, isize, Minted],   // fn_node → first entry in fn_view_origin_*
     fn_view_origin_counts: HashMap[i32, i32, Minted],   // fn_node → entry count
     fn_view_origin_paths: List[i32],             // module path sym
     fn_view_origin_names: List[i32],             // parameter or global name sym
     // NK_COPY_ARG nodes that require a .clone() call (type is Clone-only, not Copy)
     copy_arg_needs_clone: HashMap[i32, i32, Minted],   // node → 1
     // A trait's default method body as one impl's own nodes
-    // (clone_default_method_bodies): the impl, the trait's body, the copy.
+    // (clone_default_method_bodies): the impl, the trait's body, the copy,
+    // and (when the default method is generic) its synthesized NK_FN_DECL.
     default_body_clone_impls: List[i32],
     default_body_clone_origins: List[i32],
     default_body_clones: List[i32],
-    default_body_clone_index: HashMap[i64, i32, Minted],   // (impl, trait body) → index
+    default_body_clone_fn_nodes: List[i32],
+    default_body_clone_index: HashMap[i64, isize, Minted],   // (impl, trait body) → index
+    default_fn_impl_nodes: HashMap[i32, i32, Minted],      // synthesized fn_node → impl_node
     // D61: type symbols whose Debug impl the compiler generated (a derive,
     // an `error` declaration). `:?` formats them with the generated form.
     generated_debug_type_syms: List[i32],
@@ -906,7 +909,6 @@ type AstPoolState {
     module_header_files: List[i32],
     module_header_names: List[i32],
     frozen: i32,
-    adapter_node_count: i32,                             // nodes Sema wrote for built-in method values (D223, add_adapter_node)
 }
 
 // A counted handle over the node tables (#2449), as InternPool is: `clone()`
@@ -1066,10 +1068,11 @@ fn AstPool.new -> AstPool:
             default_body_clone_impls: [],
             default_body_clone_origins: [],
             default_body_clones: [],
+            default_body_clone_fn_nodes: [],
             default_body_clone_index: [:],
+            default_fn_impl_nodes: [:],
             generated_debug_type_syms: [],
             frozen: 0,
-            adapter_node_count: 0,
         }
     let st = ptr
     st.kinds.push(0)
@@ -1106,56 +1109,6 @@ impl AstPool:
         state.int_literal_radices.push(0)
         state.files.push(state.current_file_id)
         idx as NodeId
-
-    // D223: the one door through the freeze, and it builds one thing. A
-    // built-in method named as a value (`List[i32].len`) is the closure a
-    // person would write for it, `(recv, a…) => recv.method(a…)` (or
-    // `(a…) => Type.method(a…)` when `recv_sym` is 0), and Sema is the
-    // first phase that knows the method. `like` is the `Type.method`
-    // expression the closure stands for: its span and file are the
-    // closure's. Any other use is refused here, and `freeze-door-check`
-    // (in the gate) fails when a second call site appears. The door and its
-    // caller go when built-in methods have bodies in the standard library
-    // (#3483).
-    mut fn add_method_value_closure(like: NodeId, recv_sym: i32, method_sym: i32, arg_syms: &List[i32]) -> NodeId:
-        if state.kinds[like as i32] != NodeKind.NK_FIELD_ACCESS or state.data1[like as i32] != method_sym:
-            ast_pool_phase_bug("BUG: AstPool.add_method_value_closure is only for a `Type.method` expression naming a built-in method (D223)")
-        let callee_base = if recv_sym != 0: add_after_freeze(like, NodeKind.NK_IDENT, recv_sym, 0, 0) else: state.data0[like as i32]
-        let callee = add_after_freeze(like, NodeKind.NK_FIELD_ACCESS, callee_base, method_sym, 0)
-        let arg_nodes = []
-        var arg_count: i32 = 0
-        for arg_sym in arg_syms:
-            arg_nodes.push(add_after_freeze(like, NodeKind.NK_IDENT, arg_sym, 0, 0))
-            arg_count += 1
-        let call_extra = extra_len()
-        for arg_node in arg_nodes: state.extra.push(arg_node)
-        let call = add_after_freeze(like, NodeKind.NK_CALL, callee, call_extra, arg_count)
-        let params_extra = extra_len()
-        if recv_sym != 0:
-            state.extra.push(recv_sym)
-            state.extra.push(0)
-        for arg_sym in arg_syms:
-            state.extra.push(arg_sym)
-            state.extra.push(0)
-        add_after_freeze(like, NodeKind.NK_CLOSURE, call, params_extra, arg_count + (recv_sym != 0) as i32) as NodeId
-
-    // add_method_value_closure's node writer; nothing else calls it.
-    mut fn add_after_freeze(like: NodeId, kind: i32, d0: i32, d1: i32, d2: i32) -> i32:
-        let idx = node_count()
-        state.kinds.push(kind)
-        state.starts.push(state.starts[like as i32])
-        state.ends.push(state.ends[like as i32])
-        state.data0.push(d0)
-        state.data1.push(d1)
-        state.data2.push(d2)
-        state.literal_suffixes.push(LiteralSuffix.None)
-        state.int_literal_digit_idxs.push(-1)
-        state.int_literal_radices.push(0)
-        state.files.push(state.files[like as i32])
-        state.adapter_node_count += 1
-        idx
-
-    fn adapter_node_count() -> i32: state.adapter_node_count
 
     // Add extra data, returns the index in the extra array.
     mut fn add_extra(value: i32) -> i32:
@@ -1210,24 +1163,24 @@ impl AstPool:
     // (D39 as amended), the body it carries; 0 when it has none.
     fn fn_decl_evaluation_body(node: NodeId) -> i32:
         var body = get_data1(node)
-        if body != 0 and kind(body) == NodeKind.NK_UNSAFE_BLOCK and get_data2(body) == UNSAFE_ORIGIN_FN_BODY: body = get_data0(body)
-        if body != 0 and kind(body) == NodeKind.NK_INTERFACE_BODY: return get_data0(body)
+        if body != 0 and kind(body as NodeId) == NodeKind.NK_UNSAFE_BLOCK and get_data2(body as NodeId) == UNSAFE_ORIGIN_FN_BODY: body = get_data0(body as NodeId)
+        if body != 0 and kind(body as NodeId) == NodeKind.NK_INTERFACE_BODY: return get_data0(body as NodeId)
         get_data1(node)
 
     fn fn_decl_body_is_interface(node: NodeId) -> bool:
         if kind(node) != NodeKind.NK_FN_DECL:
             return false
         var body = get_data1(node)
-        if body != 0 and kind(body) == NodeKind.NK_UNSAFE_BLOCK and get_data2(body) == UNSAFE_ORIGIN_FN_BODY:
-            body = get_data0(body)
-        body != 0 and kind(body) == NodeKind.NK_INTERFACE_BODY
+        if body != 0 and kind(body as NodeId) == NodeKind.NK_UNSAFE_BLOCK and get_data2(body as NodeId) == UNSAFE_ORIGIN_FN_BODY:
+            body = get_data0(body as NodeId)
+        body != 0 and kind(body as NodeId) == NodeKind.NK_INTERFACE_BODY
 
     // D39: the global's initializer slot says the bundle object supplies it.
     fn let_decl_is_interface_provided(node: NodeId) -> bool:
         if kind(node) != NodeKind.NK_LET_DECL:
             return false
         let value = get_data1(node)
-        value != 0 and kind(value) == NodeKind.NK_INTERFACE_PROVIDED
+        value != 0 and kind(value as NodeId) == NodeKind.NK_INTERFACE_PROVIDED
 
     fn literal_suffix(idx: NodeId) -> i32:
         state.literal_suffixes[(idx as i32)]
@@ -1578,7 +1531,7 @@ impl AstPool:
     fn int_literal_expr_i64(node: i32) -> ExactIntI64:
         if node == 0:
             return ExactIntI64 { ok: 0, value: 0 }
-        let kind = kind(node)
+        let kind = kind(node as NodeId)
         if kind == NodeKind.NK_INT_LIT and not has_int_literal_exact(node as NodeId):
             return ExactIntI64 { ok: 1, value: int_lit_value(node as NodeId) }
         let expr = int_literal_exact_expr(node)
@@ -1596,20 +1549,20 @@ impl AstPool:
     fn int_literal_exact_expr(node: i32) -> ExactIntExpr:
         if node == 0:
             return ExactIntExpr { ok: 0, overflow: 1, negative: 0, lo: 0, hi: 0 }
-        let kind = kind(node)
+        let kind = kind(node as NodeId)
         if kind == NodeKind.NK_GROUPED or kind == NodeKind.NK_COMPTIME or kind == NodeKind.NK_CAST:
-            return int_literal_exact_expr(get_data0(node))
-        if kind == NodeKind.NK_UNARY and get_data0(node) == UnaryOp.UOP_NEGATE:
-            let inner = int_literal_exact_expr(get_data1(node))
+            return int_literal_exact_expr(get_data0(node as NodeId))
+        if kind == NodeKind.NK_UNARY and get_data0(node as NodeId) == UnaryOp.UOP_NEGATE:
+            let inner = int_literal_exact_expr(get_data1(node as NodeId))
             if inner.ok == 0 or inner.overflow != 0:
                 return inner
             return ExactIntExpr { ok: 1, overflow: 0, negative: (not (inner.negative != 0)) as i32, lo: inner.lo, hi: inner.hi }
         if kind != NodeKind.NK_INT_LIT:
             return ExactIntExpr { ok: 0, overflow: 1, negative: 0, lo: 0, hi: 0 }
-        if has_int_literal_exact(node):
-            let parsed = int_literal_exact_value(node)
+        if has_int_literal_exact(node as NodeId):
+            let parsed = int_literal_exact_value(node as NodeId)
             return ExactIntExpr { ok: parsed.ok, overflow: parsed.overflow, negative: 0, lo: parsed.lo, hi: parsed.hi }
-        let raw = int_lit_value(node)
+        let raw = int_lit_value(node as NodeId)
         if raw < 0:
             // Parser-folded negative literal: report magnitude + sign. For
             // i64.min the magnitude 2^63 is raw's own bit pattern read as an
@@ -1663,6 +1616,58 @@ impl AstPool:
             meta = meta + 3
         false
 
+    fn has_error_type_decls() -> bool:
+        for di in 0..decl_count():
+            let d = get_decl(di)
+            if kind(d) == NodeKind.NK_TYPE_DECL and type_decl_is_error(get_data2(d)) != 0:
+                return true
+        false
+
+    // #682-inc3: returns true if any AST node from `start_node` onward or any
+    // declaration from `start_decl` onward requires comptime_transform_module.
+    // Covers NK_COMPTIME, NK_COMPUTED_FIELD_ACCESS, derives, `error` types,
+    // static type reflection calls (ct_try_fold_type_call), and direct struct
+    // literal field projection (ct_struct_lit_field_value).
+    fn has_comptime_work_from(start_node: i32, start_decl: i32, intern: &InternPool) -> bool:
+        let s_name = intern.lookup_symbol("name") as i32
+        let s_size = intern.lookup_symbol("size") as i32
+        let s_align = intern.lookup_symbol("align") as i32
+        let s_is_copy = intern.lookup_symbol("is_copy") as i32
+        let s_implements = intern.lookup_symbol("implements") as i32
+        let s_fields = intern.lookup_symbol("fields") as i32
+        let s_variants = intern.lookup_symbol("variants") as i32
+        let s_with_cap = intern.lookup_symbol("with_capacity") as i32
+        let from_n = if start_node < 1: 1 else: start_node
+        for ni in from_n..node_count():
+            let nid = ni as NodeId
+            let k = kind(nid)
+            if k == NodeKind.NK_COMPTIME or k == NodeKind.NK_COMPUTED_FIELD_ACCESS:
+                return true
+            if k == NodeKind.NK_FIELD_ACCESS:
+                let base = get_data0(nid)
+                if base > 0 and base < node_count() and kind(base as NodeId) == NodeKind.NK_STRUCT_LIT:
+                    return true
+            if k == NodeKind.NK_CALL:
+                let callee = get_data0(nid)
+                if callee > 0 and callee < node_count() and kind(callee as NodeId) == NodeKind.NK_FIELD_ACCESS:
+                    let field = get_data1(callee as NodeId)
+                    if field != 0 and (field == s_name or field == s_size or field == s_align or field == s_is_copy or field == s_implements or field == s_fields or field == s_variants or field == s_with_cap):
+                        return true
+        let from_d = if start_decl < 0: 0 else: start_decl
+        for di in from_d..decl_count():
+            let d = get_decl(di)
+            let dk = kind(d)
+            if dk == NodeKind.NK_CONTRACT:
+                return true
+            if dk != NodeKind.NK_TYPE_DECL:
+                continue
+            if type_decl_is_error(get_data2(d)) != 0:
+                return true
+            let tm = find_type_meta(d)
+            if tm >= 0 and type_meta_derive_count(tm) > 0:
+                return true
+        false
+
     mut fn mark_compiler_hook_fn(node: NodeId, phase_sym: i32):
         state.compiler_hook_fn_nodes.push(node as i32)
         state.compiler_hook_phase_syms.push(phase_sym)
@@ -1677,8 +1682,8 @@ impl AstPool:
             return state.compiler_hook_phase_map.get(node as i32).unwrap()
         0
 
-    fn compiler_hook_count() -> i32:
-        state.compiler_hook_fn_nodes.len() as i32
+    fn compiler_hook_count() -> isize:
+        state.compiler_hook_fn_nodes.len()
 
     fn compiler_hook_node(idx: isize) -> NodeId:
         state.compiler_hook_fn_nodes[idx] as NodeId
@@ -1816,11 +1821,27 @@ impl AstPool:
     fn trait_method_field(node: NodeId, method: i32, field: i32):
         get_extra(trait_method_start(node) + method * TRAIT_METHOD_STRIDE + field)
 
+    fn trait_method_tp_start(node: NodeId, method: i32): trait_method_field(node, method, 8)
+    fn trait_method_tp_count(node: NodeId, method: i32): trait_method_field(node, method, 9)
+    fn trait_method_where_start(node: NodeId, method: i32): trait_method_field(node, method, 10)
+    fn trait_method_where_count(node: NodeId, method: i32): trait_method_field(node, method, 11)
+
     // The body of a trait's default method as `impl_node`'s own nodes; the
     // trait's body itself when the impl has no copy.
     fn impl_default_body(impl_node: i32, body: i32) -> i32:
         let index = state.default_body_clone_index.get((impl_node as i64) * 4294967296 + body as i64)
         if index.is_some(): state.default_body_clones[index.unwrap()] else: body
+
+    fn impl_default_fn_node(impl_node: i32, body: i32) -> i32:
+        let index = state.default_body_clone_index.get((impl_node as i64) * 4294967296 + body as i64)
+        if index.is_some():
+            let idx = index.unwrap()
+            if idx < state.default_body_clone_fn_nodes.len():
+                return state.default_body_clone_fn_nodes[idx]
+        0
+
+    fn impl_default_fn_impl(fn_node: i32) -> i32:
+        state.default_fn_impl_nodes.get(fn_node) ?? 0
 
     fn default_body_clone_count(): state.default_body_clones.len()
     fn default_body_clone_origin(index: i32) -> i32: state.default_body_clone_origins[index]
@@ -1881,7 +1902,7 @@ impl AstPool:
 
     // Store fn decl metadata: [node, flags, ret_type, param_start, param_count, tp_start, tp_count]
     mut fn add_fn_meta(node: NodeId, flags: i32, ret: i32, ps: i32, pc: i32, ts: i32, tc: i32):
-        let idx = state.fn_meta.len() as i32
+        let idx = state.fn_meta.len()
         state.fn_meta.push(node as i32)
         state.fn_meta.push(flags)
         state.fn_meta.push(ret)
@@ -1894,7 +1915,7 @@ impl AstPool:
     mut fn add_fn_effect_pin(node: NodeId, param_sym: i32, bits: i32):
         let n = node as i32
         if not state.fn_effect_pin_starts.contains(n):
-            state.fn_effect_pin_starts.insert(n, state.fn_effect_pin_params.len() as i32)
+            state.fn_effect_pin_starts.insert(n, state.fn_effect_pin_params.len())
             state.fn_effect_pin_counts.insert(n, 0)
         state.fn_effect_pin_params.push(param_sym)
         state.fn_effect_pin_bits.push(bits)
@@ -1925,7 +1946,7 @@ impl AstPool:
     mut fn add_fn_global_write(node: NodeId, path_sym: i32, name_sym: i32):
         let n = node as i32
         if not state.fn_global_write_starts.contains(n):
-            state.fn_global_write_starts.insert(n, state.fn_global_write_paths.len() as i32)
+            state.fn_global_write_starts.insert(n, state.fn_global_write_paths.len())
             state.fn_global_write_counts.insert(n, 0)
         state.fn_global_write_paths.push(path_sym)
         state.fn_global_write_names.push(name_sym)
@@ -1944,7 +1965,7 @@ impl AstPool:
     mut fn add_fn_view_origin(node: NodeId, path_sym: i32, name_sym: i32):
         let n = node as i32
         if not state.fn_view_origin_starts.contains(n):
-            state.fn_view_origin_starts.insert(n, state.fn_view_origin_paths.len() as i32)
+            state.fn_view_origin_starts.insert(n, state.fn_view_origin_paths.len())
             state.fn_view_origin_counts.insert(n, 0)
         state.fn_view_origin_paths.push(path_sym)
         state.fn_view_origin_names.push(name_sym)
@@ -1971,28 +1992,28 @@ impl AstPool:
         -1
 
     // Get fn metadata for a given fn decl node. Returns 7-int record start or -1.
-    fn find_fn_meta(node: NodeId) -> i32:
+    fn find_fn_meta(node: NodeId) -> isize:
         let opt = state.fn_meta_map.get(node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
-    fn fn_meta_flags(meta: i32) -> i32:
+    fn fn_meta_flags(meta: isize) -> i32:
         state.fn_meta[(meta + 1)]
 
-    fn fn_meta_ret(meta: i32) -> i32:
+    fn fn_meta_ret(meta: isize) -> i32:
         state.fn_meta[(meta + 2)]
 
-    fn fn_meta_param_start(meta: i32) -> i32:
+    fn fn_meta_param_start(meta: isize) -> i32:
         state.fn_meta[(meta + 3)]
 
-    fn fn_meta_param_count(meta: i32) -> i32:
+    fn fn_meta_param_count(meta: isize) -> i32:
         state.fn_meta[(meta + 4)]
 
-    fn fn_meta_tp_start(meta: i32) -> i32:
+    fn fn_meta_tp_start(meta: isize) -> i32:
         state.fn_meta[(meta + 5)]
 
-    fn fn_meta_tp_count(meta: i32) -> i32:
+    fn fn_meta_tp_count(meta: isize) -> i32:
         state.fn_meta[(meta + 6)]
 
     // D7: trait declarations must retain an explicit receiver to distinguish
@@ -2013,26 +2034,20 @@ impl AstPool:
             if trait_sym == 0:
                 continue
 
-            // #2520: trait identity is (module, name) — the trait declared
-            // in the impl's own file is the one the impl names; only a
-            // trait declared elsewhere falls back to first match. Taking
-            // the first same-named trait made a user's `trait One` impl
-            // inherit std One's (absent) receiver.
+            // #2520 / #751: trait identity is (module, name) — the trait declared
+            // in the impl's own file wins. When the trait is imported from another
+            // file and multiple modules declare the same trait name, pick the
+            // candidate whose declared methods match the impl's methods rather than
+            // blindly taking the first trait in declaration order.
             var trait_node = 0 as NodeId
-            var fallback_node = 0 as NodeId
+            let trait_candidates = []
             for trait_di in 0..decl_count():
                 let candidate = get_decl(trait_di)
                 if kind(candidate) == NodeKind.NK_TRAIT_DECL and get_data0(candidate) == trait_sym:
-                    if fallback_node == 0:
-                        fallback_node = candidate
                     if file(candidate) == file(impl_node):
                         trait_node = candidate
                         break
-            if trait_node == 0:
-                trait_node = fallback_node
-            if trait_node == 0:
-                continue
-
+                    trait_candidates.push(candidate)
             let impl_extra = get_data1(impl_node)
             let assoc_count = get_extra(impl_extra)
             let method_count = get_extra(impl_extra + 1 + assoc_count * 2)
@@ -2040,16 +2055,40 @@ impl AstPool:
             if first_method_di < 0:
                 ast_pool_phase_bug("BUG: trait impl method range precedes the AST declaration table")
 
+            if trait_node == 0 and trait_candidates.len() > 0:
+                var best_node = trait_candidates[0]
+                var best_hits: i32 = -1
+                if trait_candidates.len() > 1:
+                    let owner_text = intern.resolve(get_data0(impl_node) as Symbol)
+                    for cand in trait_candidates:
+                        var hits: i32 = 0
+                        for mo in 0..method_count:
+                            let mn = get_decl(first_method_di + mo)
+                            if kind(mn) != NodeKind.NK_FN_DECL:
+                                continue
+                            let mname = intern.resolve(get_data0(mn) as Symbol)
+                            for tmi in 0..trait_method_count(cand):
+                                let bsym = trait_method_field(cand, tmi, TRAIT_METHOD_NAME)
+                                if mname == owner_text ++ "." ++ intern.resolve(bsym as Symbol):
+                                    hits = hits + 1
+                                    break
+                        if hits > best_hits:
+                            best_hits = hits
+                            best_node = cand
+                trait_node = best_node
+            if trait_node == 0:
+                continue
+
             for method_offset in 0..method_count:
                 let method_node = get_decl(first_method_di + method_offset)
                 if kind(method_node) != NodeKind.NK_FN_DECL:
                     ast_pool_phase_bug("BUG: trait impl method range contains a non-function declaration")
-                let method_name = intern.resolve(get_data0(method_node))
+                let method_name = intern.resolve(get_data0(method_node) as Symbol)
 
                 var trait_method: i32 = -1
                 for trait_mi in 0..trait_method_count(trait_node):
                     let bare_sym = trait_method_field(trait_node, trait_mi, TRAIT_METHOD_NAME)
-                    let expected = intern.resolve(get_data0(impl_node)) ++ "." ++ intern.resolve(bare_sym)
+                    let expected = intern.resolve(get_data0(impl_node) as Symbol) ++ "." ++ intern.resolve(bare_sym as Symbol)
                     if method_name == expected:
                         trait_method = trait_mi
                         break
@@ -2060,7 +2099,7 @@ impl AstPool:
                 if trait_param_count <= 0:
                     continue
                 let trait_param_start = trait_method_field(trait_node, trait_method, TRAIT_METHOD_PARAM_START)
-                if intern.resolve(fn_param_name(trait_param_start, 0)) != "self":
+                if intern.resolve((fn_param_name(trait_param_start, 0)) as Symbol) != "self":
                     continue
                 let receiver_flags = fn_param_flags(trait_param_start, 0)
                 if fn_param_is_ref_self(receiver_flags) == 0 and fn_param_is_mut_self(receiver_flags) == 0 and fn_param_is_move_self(receiver_flags) == 0:
@@ -2071,7 +2110,7 @@ impl AstPool:
                     ast_pool_phase_bug("BUG: trait impl method has no function metadata")
                 let old_param_start = fn_meta_param_start(meta)
                 let old_param_count = fn_meta_param_count(meta)
-                if old_param_count > 0 and intern.resolve(fn_param_name(old_param_start, 0)) == "self":
+                if old_param_count > 0 and intern.resolve((fn_param_name(old_param_start, 0)) as Symbol) == "self":
                     continue
 
                 let new_param_start = extra_len()
@@ -2143,7 +2182,7 @@ impl AstPool:
                 continue
             let owner = own_package_receiver_type(fn_node, self_sym, intern, struct_decls, named, file_packages, false)
             if owner != 0:
-                let name = intern.resolve(get_data0(fn_node))
+                let name = intern.resolve(get_data0(fn_node) as Symbol)
                 let method_sym = intern.lookup_symbol(name.slice(name.find(".") + 1, name.len()))
                 // Kept with the most arguments any method of the name takes
                 // (plus one, so a method of none is still found).
@@ -2171,7 +2210,7 @@ impl AstPool:
         let meta = find_fn_meta(fn_node)
         if meta < 0 or fn_meta_param_count(meta) == 0 or fn_param_name(fn_meta_param_start(meta), 0) != self_sym:
             return 0
-        let name = intern.resolve(get_data0(fn_node))
+        let name = intern.resolve(get_data0(fn_node) as Symbol)
         var dot = -1
         for ci in 0..name.len():
             if name[ci] == '.':
@@ -2179,7 +2218,9 @@ impl AstPool:
                 break
         if dot <= 0:
             return 0
-        let owner_sym = intern.lookup_symbol(name.slice(0, dot))
+        let raw_owner = name.slice(0, dot)
+        let owner_name = if not require_body and raw_owner.starts_with("__ref__"): raw_owner.slice(7, raw_owner.len()) else: raw_owner
+        let owner_sym = intern.lookup_symbol(owner_name) as i32
         let file = file(fn_node) as i32
         let own = struct_decls.get(ast_pair_key(file, owner_sym)) ?? 0
         if own != 0:
@@ -2495,22 +2536,22 @@ impl AstPool:
         if state.call_named_args.contains(call_node as i32): true else: false
 
     mut fn add_type_meta(node: NodeId, derive_start: i32, derive_count: i32):
-        let idx = state.type_meta.len() as i32
+        let idx = state.type_meta.len()
         state.type_meta.push(node as i32)
         state.type_meta.push(derive_start)
         state.type_meta.push(derive_count)
         state.type_meta_map.insert(node as i32, idx)
 
-    fn find_type_meta(node: NodeId) -> i32:
+    fn find_type_meta(node: NodeId) -> isize:
         let opt = state.type_meta_map.get(node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
-    fn type_meta_derive_start(meta: i32) -> i32:
+    fn type_meta_derive_start(meta: isize) -> i32:
         state.type_meta[(meta + 1)]
 
-    fn type_meta_derive_count(meta: i32) -> i32:
+    fn type_meta_derive_count(meta: isize) -> i32:
         state.type_meta[(meta + 2)]
 
     mut fn add_facade_override(clause: NodeId): state.facade_overrides.push(clause as i32)
@@ -2518,7 +2559,7 @@ impl AstPool:
     fn facade_overridden(clause: i32): state.facade_overrides.contains(clause)
 
     mut fn add_pattern_qualifier(node: NodeId, type_sym: i32):
-        let idx = state.pattern_qualifiers.len() as i32
+        let idx = state.pattern_qualifiers.len()
         state.pattern_qualifiers.push(node as i32)
         state.pattern_qualifiers.push(type_sym)
         state.pattern_qualifier_map.insert(node as i32, idx)
@@ -2693,33 +2734,33 @@ impl AstPool:
     fn closure_ret_type(node: NodeId) -> i32: state.closure_ret_type_map.get(node as i32) ?? 0
 
     mut fn add_where_meta(fn_node: NodeId, extra_start: i32, clause_count: i32):
-        let idx = state.where_meta.len() as i32
+        let idx = state.where_meta.len()
         state.where_meta.push(fn_node as i32)
         state.where_meta.push(extra_start)
         state.where_meta.push(clause_count)
         state.where_meta_map.insert(fn_node as i32, idx)
 
-    fn find_where_meta(fn_node: NodeId) -> i32:
+    fn find_where_meta(fn_node: NodeId) -> isize:
         let opt = state.where_meta_map.get(fn_node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
     mut fn add_impl_type_params(impl_node: NodeId, tp_start: i32, tp_count: i32):
-        let idx = state.impl_type_params.len() as i32
+        let idx = state.impl_type_params.len()
         state.impl_type_params.push(impl_node as i32)
         state.impl_type_params.push(tp_start)
         state.impl_type_params.push(tp_count)
         state.impl_type_params_map.insert(impl_node as i32, idx)
 
-    fn find_impl_type_params(impl_node: NodeId) -> i32:
+    fn find_impl_type_params(impl_node: NodeId) -> isize:
         let opt = state.impl_type_params_map.get(impl_node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
-    fn impl_type_params_start(meta: i32) -> i32: state.impl_type_params[(meta + 1)]
-    fn impl_type_params_count(meta: i32) -> i32: state.impl_type_params[(meta + 2)]
+    fn impl_type_params_start(meta: isize) -> i32: state.impl_type_params[(meta + 1)]
+    fn impl_type_params_count(meta: isize) -> i32: state.impl_type_params[(meta + 2)]
 
     mut fn add_impl_target_type_node(impl_node: NodeId, type_node: NodeId):
         state.impl_target_type_nodes.push(impl_node as i32)
@@ -2738,13 +2779,13 @@ impl AstPool:
         0 as NodeId
 
     mut fn add_impl_trait_type_args(impl_node: NodeId, args_start: i32, args_count: i32):
-        let idx = state.impl_trait_type_args.len() as i32
+        let idx = state.impl_trait_type_args.len()
         state.impl_trait_type_args.push(impl_node as i32)
         state.impl_trait_type_args.push(args_start)
         state.impl_trait_type_args.push(args_count)
         state.impl_trait_type_args_map.insert(impl_node as i32, idx)
 
-    fn find_impl_trait_type_args(impl_node: NodeId) -> i32:
+    fn find_impl_trait_type_args(impl_node: NodeId) -> isize:
         let opt = state.impl_trait_type_args_map.get(impl_node as i32)
         if opt.is_some():
             return opt.unwrap()
@@ -2754,7 +2795,7 @@ impl AstPool:
     // that holds the bound's trait symbol: `G: Gen[T]` records `[T]`, so a
     // call can infer T from the type G is bound to (#1732).
     mut fn add_type_bound_args(bound_extra_idx: i32, arg_nodes: List[i32]):
-        let idx = state.type_bound_args.len() as i32
+        let idx = state.type_bound_args.len()
         state.type_bound_args.push(bound_extra_idx)
         state.type_bound_args.push(state.type_bound_arg_nodes.len() as i32)
         state.type_bound_args.push(arg_nodes.len() as i32)
@@ -2762,73 +2803,73 @@ impl AstPool:
             state.type_bound_arg_nodes.push(n)
         state.type_bound_args_map.insert(bound_extra_idx, idx)
 
-    fn find_type_bound_args(bound_extra_idx: i32) -> i32: state.type_bound_args_map.get(bound_extra_idx) ?? -1
+    fn find_type_bound_args(bound_extra_idx: i32) -> isize: state.type_bound_args_map.get(bound_extra_idx) ?? -1
 
     // The argument type nodes of the bound record `meta`.
-    fn type_bound_arg_nodes(meta: i32) -> List[i32]:
+    fn type_bound_arg_nodes(meta: isize) -> List[i32]:
         let out: List[i32] = []
         let start: i32 = state.type_bound_args[(meta + 1)]
         for i in 0..state.type_bound_args[(meta + 2)]:
             out.push(state.type_bound_arg_nodes[(start + i)])
         out
 
-    fn impl_trait_type_args_start(meta: i32) -> i32: state.impl_trait_type_args[(meta + 1)]
-    fn impl_trait_type_args_count(meta: i32) -> i32: state.impl_trait_type_args[(meta + 2)]
+    fn impl_trait_type_args_start(meta: isize) -> i32: state.impl_trait_type_args[(meta + 1)]
+    fn impl_trait_type_args_count(meta: isize) -> i32: state.impl_trait_type_args[(meta + 2)]
 
     fn fn_param_patterns_len() -> i32:
         state.fn_param_patterns.len() as i32
 
-    mut fn add_fn_param_pattern_value(node: NodeId) -> Unit:
+    mut fn add_fn_param_pattern_value(node: NodeId):
         state.fn_param_patterns.push(node as i32)
 
     fn fn_param_pattern_value(idx: i32) -> NodeId:
         (state.fn_param_patterns[idx]) as NodeId
 
     mut fn add_fn_param_pattern_meta(node: NodeId, start: i32, count: i32):
-        let idx = state.fn_param_pattern_meta.len() as i32
+        let idx = state.fn_param_pattern_meta.len()
         state.fn_param_pattern_meta.push(node as i32)
         state.fn_param_pattern_meta.push(start)
         state.fn_param_pattern_meta.push(count)
         state.fn_param_pattern_meta_map.insert(node as i32, idx)
 
-    fn find_fn_param_pattern_meta(node: NodeId) -> i32:
+    fn find_fn_param_pattern_meta(node: NodeId) -> isize:
         let opt = state.fn_param_pattern_meta_map.get(node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
-    fn fn_param_pattern_meta_start(meta: i32) -> i32:
+    fn fn_param_pattern_meta_start(meta: isize) -> i32:
         state.fn_param_pattern_meta[(meta + 1)]
 
-    fn fn_param_pattern_meta_count(meta: i32) -> i32:
+    fn fn_param_pattern_meta_count(meta: isize) -> i32:
         state.fn_param_pattern_meta[(meta + 2)]
 
     mut fn add_for_meta(node: NodeId, index_binding: i32, label: i32):
-        let idx = state.for_meta.len() as i32
+        let idx = state.for_meta.len()
         state.for_meta.push(node as i32)
         state.for_meta.push(index_binding)
         state.for_meta.push(label)
         state.for_meta_map.insert(node as i32, idx)
 
-    fn find_for_meta(node: NodeId) -> i32:
+    fn find_for_meta(node: NodeId) -> isize:
         let opt = state.for_meta_map.get(node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
-    fn for_meta_index_binding(meta: i32) -> i32:
+    fn for_meta_index_binding(meta: isize) -> i32:
         state.for_meta[(meta + 1)]
 
-    fn for_meta_label(meta: i32) -> i32:
+    fn for_meta_label(meta: isize) -> i32:
         state.for_meta[(meta + 2)]
 
     // §13.6a: a one-clause `for` over an Option or Result is a comprehension,
     // not a loop, and only Sema knows the iterable's type. The parser records
     // the comprehension reading beside the loop; Sema adopts it for a carrier.
     mut fn add_for_carrier_alt(node: NodeId, alt: NodeId):
-        state.for_carrier_alts.push(node)
-        state.for_carrier_alts.push(alt)
-        state.for_carrier_alt_map.insert(node, alt)
+        state.for_carrier_alts.push(node as i32)
+        state.for_carrier_alts.push(alt as i32)
+        state.for_carrier_alt_map.insert(node as i32, alt as i32)
 
     fn for_carrier_alt(node: i32): state.for_carrier_alt_map.get(node) ?? 0
 
@@ -2836,25 +2877,25 @@ impl AstPool:
     // over one clause, the yield form when BODY is exactly `yield E`), built
     // over this for node's own children.
     mut fn build_for_carrier_alt(for_node: i32, binding_is_pat: bool, payload_sym: i32, fail_sym: i32) -> NodeId:
-        let start = get_start(for_node)
-        let binding = get_data0(for_node)
+        let start = get_start(for_node as NodeId)
+        let binding = get_data0(for_node as NodeId)
         let pats: List[i32] = []
         pats.push(if binding_is_pat: binding else: add_node(NodeKind.NK_PAT_IDENT, start, start, binding, 0, 0))
         let exprs: List[i32] = []
-        exprs.push(get_data1(for_node))
+        exprs.push(get_data1(for_node as NodeId))
         let kinds: List[i32] = []
         kinds.push(0)
         let fail_syms: List[i32] = []
         fail_syms.push(fail_sym)
-        let body = get_data2(for_node)
+        let body = get_data2(for_node as NodeId)
         let yielded = ast_for_body_yield_value(self, body)
-        build_comprehension_match(start, get_end(for_node), payload_sym, 0, fail_syms, pats, exprs, kinds, if yielded != 0: yielded else: body, yielded != 0)
+        build_comprehension_match(start, get_end(for_node as NodeId), payload_sym, 0, fail_syms, pats, exprs, kinds, if yielded != 0: yielded else: body, yielded != 0)
 
     // The placeholder symbols of an alternative build_for_carrier_alt made:
     // its payload pattern's variant and its failure arm's binding.
-    fn carrier_alt_payload_sym(alt: i32): get_data0(get_data0(get_extra(get_data1(alt))))
+    fn carrier_alt_payload_sym(alt: i32): get_data0(get_data0((get_extra(get_data1(alt as NodeId))) as NodeId) as NodeId)
 
-    fn carrier_alt_fail_sym(alt: i32): get_data0(get_data0(get_extra(get_data1(alt) + 1)))
+    fn carrier_alt_fail_sym(alt: i32): get_data0(get_data0((get_extra(get_data1(alt as NodeId) + 1)) as NodeId) as NodeId)
 
     // §13.6a: a for-comprehension is one nested match per clause. Clause i
     // binds `pats[i]` from `exprs[i]` (`kinds[i]` 1: an `if` guard):
@@ -2863,7 +2904,7 @@ impl AstPool:
     // `body`, wrapped in `_Payload(...)` in the yield form. Sema resolves the
     // placeholders against each clause's carrier.
     mut fn build_comprehension_match(start: i32, end: i32, payload_sym: i32, empty_sym: i32, fail_syms: &List[i32], pats: &List[i32], exprs: &List[i32], kinds: &List[i32], body: i32, has_yield: bool) -> NodeId:
-        var inner = body
+        var inner: NodeId = body as NodeId
         if has_yield:
             let some_callee = add_node(NodeKind.NK_IDENT, start, start, payload_sym, 0, 0)
             let some_extra = extra_len()
@@ -2894,18 +2935,18 @@ impl AstPool:
         inner
 
     mut fn add_block_meta(node: NodeId, label: i32):
-        let idx = state.block_meta.len() as i32
+        let idx = state.block_meta.len()
         state.block_meta.push(node as i32)
         state.block_meta.push(label)
         state.block_meta_map.insert(node as i32, idx)
 
-    fn find_block_meta(node: NodeId) -> i32:
+    fn find_block_meta(node: NodeId) -> isize:
         let opt = state.block_meta_map.get(node as i32)
         if opt.is_some():
             return opt.unwrap()
         -1
 
-    fn block_meta_label(meta: i32) -> i32:
+    fn block_meta_label(meta: isize) -> i32:
         state.block_meta[(meta + 1)]
 
 fn ast_pattern_binding_key(parent: i32, binding: i32): (parent as i64) * 4294967296 + (binding as i64)
@@ -2916,11 +2957,11 @@ fn ast_pair_key(a: i32, b: i32): (a as i64) * 4294967296 + (b as i64)
 // line of its block — else 0. §13.6a: that body is the yield form.
 fn ast_for_body_yield_value(pool: &AstPool, body: i32) -> i32:
     var node = body
-    if node != 0 and pool.kind(node) == NodeKind.NK_BLOCK:
-        let count = pool.get_data1(node)
-        let tail = pool.get_data2(node)
-        node = if count == 0: tail else if count == 1 and tail == 0: pool.get_extra(pool.get_data0(node)) else: 0
-    if node != 0 and pool.kind(node) == NodeKind.NK_YIELD: pool.get_data0(node) else: 0
+    if node != 0 and pool.kind(node as NodeId) == NodeKind.NK_BLOCK:
+        let count = pool.get_data1(node as NodeId)
+        let tail = pool.get_data2(node as NodeId)
+        node = if count == 0: tail else if count == 1 and tail == 0: pool.get_extra(pool.get_data0(node as NodeId)) else: 0
+    if node != 0 and pool.kind(node as NodeId) == NodeKind.NK_YIELD: pool.get_data0(node as NodeId) else: 0
 
 fn ast_is_pattern_kind(kind: i32):
     kind == NodeKind.NK_PAT_WILDCARD or
@@ -2942,9 +2983,9 @@ fn ast_is_pattern_kind(kind: i32):
 
 impl AstPool:
     // NK_LET_ELSE's head (#1354): every pattern let carries one.
-    fn let_pattern(let_node: i32): get_data0(get_data0(let_node))
-    fn let_pattern_is_mut(let_node: i32): get_data1(get_data0(let_node)) % 2
-    fn let_pattern_type_ann(let_node: i32): get_data2(get_data0(let_node))
+    fn let_pattern(let_node: i32): get_data0((get_data0(let_node as NodeId)) as NodeId)
+    fn let_pattern_is_mut(let_node: i32): get_data1((get_data0(let_node as NodeId)) as NodeId) % 2
+    fn let_pattern_type_ann(let_node: i32): get_data2((get_data0(let_node as NodeId)) as NodeId)
 
     fn is_pattern_node(node: i32) -> bool:
         if node <= 0 or node >= node_count():
@@ -2954,8 +2995,8 @@ impl AstPool:
     // Tuple rest patterns (§9.7 `let (head, ..tail)`, #1366): the position
     // of the first `..` in an NK_PAT_TUPLE, -1 when it has none.
     fn tuple_pattern_rest_index(pat: i32) -> i32:
-        let start = get_data0(pat)
-        for i in 0..get_data1(pat):
+        let start = get_data0(pat as NodeId)
+        for i in 0..get_data1(pat as NodeId):
             let elem = get_extra(start + i)
             if elem > 0 and kind(elem as NodeId) == NodeKind.NK_PAT_REST:
                 return i
@@ -2965,7 +3006,7 @@ impl AstPool:
     // same position before the rest, counted from the end after it.
     fn tuple_pattern_subject_index(pat: i32, i: i32, subject_count: i32) -> i32:
         let rest = tuple_pattern_rest_index(pat)
-        if rest < 0 or i < rest: i else: subject_count - (get_data1(pat) - i)
+        if rest < 0 or i < rest: i else: subject_count - (get_data1(pat as NodeId) - i)
 
     // NK_FOR / comprehension binding slots hold an untagged union: a plain
     // binding stores the SYMBOL id, a pattern binding stores the pattern
@@ -3150,4 +3191,216 @@ impl AstPool:
 // NodeKind.NK_NEG_MATCH_OP: d0=lhs(str expr), d1=regex expr, d2=0
 // NodeKind.NK_PAT_REGEX:    d0=pattern_sym, d1=flags_sym, d2=0
 // NodeKind.NK_PAT_ENUM_SHORTHAND: d0=name(sym), d1=extra_start, d2=binding_count
+
+// ── Unified string literal validation & escape decoding (§29.7, §15.3) ───
+
+fn ast_hex_digit_value(ch: i32) -> i32:
+    if ch >= 48 and ch <= 57: return ch - 48
+    if ch >= 97 and ch <= 102: return ch - 87
+    if ch >= 65 and ch <= 70: return ch - 55
+    -1
+
+fn ast_push_utf8_scalar(mut out: List[u8], cp: u32):
+    if cp <= 0x7Fu32:
+        out.push(cp as u8)
+    else if cp <= 0x7FFu32:
+        out.push((0xC0u32 | (cp >> 6)) as u8)
+        out.push((0x80u32 | (cp & 0x3Fu32)) as u8)
+    else if cp <= 0xFFFFu32:
+        out.push((0xE0u32 | (cp >> 12)) as u8)
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)) as u8)
+        out.push((0x80u32 | (cp & 0x3Fu32)) as u8)
+    else:
+        out.push((0xF0u32 | (cp >> 18)) as u8)
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)) as u8)
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)) as u8)
+        out.push((0x80u32 | (cp & 0x3Fu32)) as u8)
+
+// RFC 3629 UTF-8 sequence length at byte `i` of `text`, or 0 if invalid.
+fn ast_utf8_seq_len(text: &str, i: i64) -> i64:
+    let n = text.len()
+    if i < 0 or i >= n: return 0
+    let b0 = text[i] as i32
+    if b0 < 0x80: return 1
+    var need: i64 = 0
+    var lo = 0x80
+    var hi = 0xBF
+    if b0 >= 0xC2 and b0 <= 0xDF:
+        need = 1
+    else if b0 == 0xE0:
+        need = 2
+        lo = 0xA0
+    else if (b0 >= 0xE1 and b0 <= 0xEC) or (b0 >= 0xEE and b0 <= 0xEF):
+        need = 2
+    else if b0 == 0xED:
+        need = 2
+        hi = 0x9F
+    else if b0 == 0xF0:
+        need = 3
+        lo = 0x90
+    else if b0 >= 0xF1 and b0 <= 0xF3:
+        need = 3
+    else if b0 == 0xF4:
+        need = 3
+        hi = 0x8F
+    else:
+        return 0
+    if i + need >= n: return 0
+    let b1 = text[i + 1] as i32
+    if b1 < lo or b1 > hi: return 0
+    var k: i64 = 2
+    while k <= need:
+        let bk = text[i + k] as i32
+        if bk < 0x80 or bk > 0xBF: return 0
+        k += 1
+    need + 1
+
+fn ast_utf8_first_invalid(text: &str) -> i64:
+    let n = text.len()
+    var i: i64 = 0
+    while i < n:
+        let step = ast_utf8_seq_len(text, i)
+        if step == 0: return i
+        i += step
+    -1
+
+// Front-end single-source validation for all string literal forms (§29.7, §15.3).
+// Returns "" when valid, or a diagnostic message on the first invalid escape / byte.
+fn ast_validate_string_literal(content: &str, is_fstring: bool, is_cstr: bool, is_raw: bool) -> str:
+    if is_raw:
+        let bad_raw = ast_utf8_first_invalid(content)
+        if bad_raw >= 0:
+            return f"invalid UTF-8 byte sequence at offset {bad_raw} in raw string literal"
+        return ""
+    let n = content.len()
+    var depth = 0
+    var i: i64 = 0
+    while i < n:
+        let ch = content[i] as i32
+        if is_fstring and depth > 0:
+            if ch == '{': depth += 1
+            else if ch == '}': depth -= 1
+            i += 1
+            continue
+        if is_fstring and ch == '{':
+            if i + 1 < n and content[i + 1] == '{':
+                i += 2
+            else:
+                depth = 1
+                i += 1
+            continue
+        if ch == '\\':
+            if i + 1 >= n:
+                return "unterminated escape sequence in string literal"
+            let esc = content[i + 1] as i32
+            if esc == 'x':
+                if i + 3 >= n:
+                    return "invalid hex escape sequence: expected two hexadecimal digits after '\\x'"
+                let hi = ast_hex_digit_value(content[i + 2] as i32)
+                let lo = ast_hex_digit_value(content[i + 3] as i32)
+                if hi < 0 or lo < 0:
+                    return "invalid hex escape sequence '\\x" ++ content.slice(i + 2, i + 4) ++ "': expected two hexadecimal digits"
+                if not is_cstr and hi * 16 + lo >= 0x80:
+                    return "non-ASCII hex escape '\\x" ++ content.slice(i + 2, i + 4) ++ "' is not allowed in UTF-8 str literal (use '\\u{...}' for Unicode scalar values, '[0x80u8, ...]' for raw bytes, or 'c\"...\"' for raw C bytes)"
+                i += 4
+                continue
+            if esc == 'u':
+                if i + 2 >= n or content[i + 2] != '{':
+                    return "invalid Unicode escape: expected '\\u{H...}' with 1 to 6 hexadecimal digits"
+                var j = i + 3
+                while j < n and content[j] != '}':
+                    j += 1
+                if j >= n:
+                    return "unterminated Unicode escape '\\u{...}': missing closing '}'"
+                let digits = j - (i + 3)
+                if digits == 0:
+                    return "empty Unicode escape '\\u{}': expected 1 to 6 hexadecimal digits"
+                if digits > 6:
+                    return "Unicode escape '\\u{" ++ content.slice(i + 3, j) ++ "}' has more than 6 hexadecimal digits"
+                var cp: u32 = 0
+                for k in (i + 3)..j:
+                    let d = ast_hex_digit_value(content[k] as i32)
+                    if d < 0:
+                        return "invalid hexadecimal digit in Unicode escape '\\u{" ++ content.slice(i + 3, j) ++ "}'"
+                    cp = (cp << 4) | (d as u32)
+                if cp >= 0xD800u32 and cp <= 0xDFFFu32:
+                    return "Unicode escape '\\u{" ++ content.slice(i + 3, j) ++ "}' is a UTF-16 surrogate code point (U+D800..U+DFFF), not a valid Unicode scalar value"
+                if cp > 0x10FFFFu32:
+                    return "Unicode escape '\\u{" ++ content.slice(i + 3, j) ++ "}' exceeds maximum Unicode scalar value U+10FFFF"
+                i = j + 1
+                continue
+            if esc == 'n' or esc == 't' or esc == 'r' or esc == '0' or esc == '\\' or esc == '"' or esc == '\'' or esc == '{' or esc == '}':
+                i += 2
+                continue
+            return "unknown escape sequence '\\" ++ content.slice(i + 1, i + 2) ++ "' in string literal (supported: \\n \\t \\r \\0 \\\\ \\\" \\' \\{ \\} \\xHH \\u{H...})"
+        if not is_cstr and ch >= 0x80:
+            let step = ast_utf8_seq_len(content, i)
+            if step == 0:
+                return f"invalid UTF-8 byte sequence at offset {i} in string literal"
+            i += step
+            continue
+        i += 1
+    ""
+
+// Single source of truth for decoding string and C-string literal escapes
+// across LLVM codegen, C codegen, comptime, Sema, and c_import.
+fn ast_decode_string_escapes(text: &str) -> str:
+    let len = text.len()
+    if len == 0: return ""
+    var out: List[u8] = List.with_capacity(len)
+    var i: i64 = 0
+    while i < len:
+        let ch = text[i]
+        if ch == '\\' and i + 1 < len:
+            i += 1
+            let esc = text[i]
+            if esc == 'x' and i + 2 < len:
+                let hi = ast_hex_digit_value(text[i + 1] as i32)
+                let lo = ast_hex_digit_value(text[i + 2] as i32)
+                if hi >= 0 and lo >= 0:
+                    out.push((hi * 16 + lo) as u8)
+                    i += 2
+                else:
+                    out.push(esc)
+            else if esc == 'u' and i + 2 < len and text[i + 1] == '{':
+                var j = i + 2
+                var cp: u32 = 0
+                var valid = true
+                while j < len and text[j] != '}':
+                    let d = ast_hex_digit_value(text[j] as i32)
+                    if d < 0:
+                        valid = false
+                        break
+                    cp = (cp << 4) | (d as u32)
+                    j += 1
+                let digits = j - (i + 2)
+                if valid and j < len and text[j] == '}' and digits >= 1 and digits <= 6 and cp <= 0x10FFFFu32 and not (cp >= 0xD800u32 and cp <= 0xDFFFu32):
+                    ast_push_utf8_scalar(mut out, cp)
+                    i = j
+                else:
+                    out.push(esc)
+            else if esc == 'n':
+                out.push(10)
+            else if esc == 't':
+                out.push(9)
+            else if esc == 'r':
+                out.push(13)
+            else if esc == '0':
+                out.push(0)
+            else if esc == '\\':
+                out.push(92)
+            else if esc == '"':
+                out.push(34)
+            else:
+                out.push(esc)
+        else:
+            out.push(ch)
+        i += 1
+    if out.len() == 0: return ""
+    with_str_from_bytes(&out[0] as *const u8, out.len())
+
+fn ast_decode_string_payload(raw: &str) -> str:
+    if raw.len() >= 5 and raw[0] == 1 and raw[1] == 114 and raw[2] == 97 and raw[3] == 119 and raw[4] == 1:
+        return raw.slice(5, raw.len())
+    ast_decode_string_escapes(raw)
 

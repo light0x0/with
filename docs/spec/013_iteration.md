@@ -77,10 +77,188 @@ impl Iter[u8] for MyBuffer: ...
 impl Iter[str] for MyBuffer: ...      // REJECTED: MyBuffer already implements Iter[u8]
 ```
 
-This restriction replaces the need for associated types on `Iter`
-in v1.0. A type that genuinely needs to yield different element
-types should provide named methods returning different iterator
-types (e.g., `.bytes() -> ByteIter`, `.lines() -> LineIter`).
+A type that genuinely needs to yield different element types should provide
+named methods returning different iterator types (e.g., `.bytes() -> ByteIter`,
+`.lines() -> LineIter`).
+
+### 13.2a The `IntoIter` Trait
+
+```
+pub trait IntoIter[T]:
+    type Iter: Iter[T]
+    move fn into_iter() -> Self.Iter
+
+impl[T, I: Iter[T]] IntoIter[T] for I:
+    type Iter = I
+    move fn into_iter() -> I: self
+```
+
+**One-implementation rule:** Analogous to `Iter[T]` (§13.2), a given exact
+`Self` type may implement `IntoIter[T]` for **at most one `T`** (and
+therefore at most one `Self.Iter`). Consequently, a constraint
+`C: IntoIter[U]` uniquely determines both `U` and `C.Iter` without
+annotation.
+
+Because a collection `Coll[T]` and its shared view `&Coll[T]` are **distinct
+`Self` types** (§11.4), a collection cleanly provides both consuming and
+observing iteration through one trait:
+
+- `impl[T] IntoIter[T] for Coll[T]` (`type Iter = CollIntoIter[T]`) consumes
+  the collection and yields owned `T` elements.
+- `impl[T] IntoIter[&T] for &Coll[T]` (`type Iter = CollIter[T]`) observes
+  the collection through a shared view and yields `&T` views (ephemeral,
+  originating in the viewed collection).
+
+Every `Iter[T]` automatically satisfies `IntoIter[T]` via the blanket
+implementation above.
+
+**`.iter()` is an optional convenience convention:** Implementing `IntoIter`
+for `&MyColl` alone enables `for`, `|>`, sequence method calls (D266),
+`Iter`-constrained arguments (§13.5), `flatten`, `flat_map`, and explicit
+`(&coll).into_iter()`. Standard-library collections also provide the 1-line
+inherent convenience method `pub fn iter() -> CollIter[T]: self.into_iter()`;
+user collections may follow the same convention when they want `.iter()` as a
+shorthand, without compiler magic.
+
+**Built-in sequences and exclusions:**
+
+- Built-in sequences — slices `[]T`, fixed arrays `[T; N]`, and steppable
+  ranges `Range[T]` / `RangeInclusive[T]` for `T: One + Ord` — participate in
+  the same observing iteration protocol (yielding `&T` for slices and fixed
+  arrays, and `T` for ranges). User-defined collections need zero compiler
+  registration: implementing `IntoIter` for `&MyColl` enables all observing
+  iteration forms.
+- **Exclusions:** `str` and `String` do not implement `IntoIter` (code points
+  vs bytes vs lines must be spelled: `.chars()`, `.bytes()`, `.lines()`).
+  Mutable traversal (`iter_place()`), push generators (`Gen[T]`, §13.4),
+  `Option[T]`/`Result[T, E]` carriers (§13.6a), and channel receivers
+  (`Receiver[T]`, §14) remain outside `IntoIter`.
+
+### 13.2b `FromIter[T]` and `collect`
+
+```
+pub trait FromIter[T]:
+    fn from_gen[G: Gen[T]](g: G) -> Self
+    fn from_iter[I: Iter[T]](iter: I) -> Self:
+        let wrapped: __IterAsGen[T, I] = __IterAsGen { inner: iter }
+        Self.from_gen(wrapped)
+```
+
+`FromIter[T]` is the single, user-extensible, push-first protocol for building
+a collection or target type from either a push generator (`Gen[T]`, §13.4) or
+a pull iterator (`Iter[T]`, §13.2) of `T` elements (D274). Any library or
+application type may implement `FromIter[T]` without compiler registration by
+supplying `from_gen` alone, and immediately participates in `collect` (§13.3,
+§13.4), direct `Target.from_gen(...)`, and direct `Target.from_iter(...)` calls
+with zero fiber allocation. The pull-to-push bridge `__IterAsGen[T, I]` is
+package-private to `std.traits`; with closure CoW uniqueness propagation and
+inlining at `-O1`, `from_iter`'s default forwarding matches a hand-written
+`next()` loop, so none of the six standard library implementations override
+`from_iter`.
+
+**Multiple implementations permitted:** Unlike `Iter[T]` (§13.2) and
+`IntoIter[T]` (§13.2a), a type may implement `FromIter[T]` for more than one
+element type `T` (subject to ordinary coherence, §11.4), provided any
+bare-constructor completion at a call site still resolves uniquely (§11.2b).
+
+**Direct `from_iter` and `from_gen` preserve exact element types:** Calling
+`Target.from_iter(iter)` or `Target.from_gen(g)` directly does **not**
+materialize views in Phase 1 — it passes the sequence's exact element type `T`
+unchanged. When a concrete target fixes an owned element type
+(`List[i32].from_iter(xs)`), §13.5 element adaptation adapts `Iter[&i32]` to
+`Iter[i32]` in Phase 2 while still observing `xs`:
+
+```
+let xs: List[i32] = [1, 2, 3]
+let views = List.from_iter(xs)              // Phase 1: observes xs -> List[&i32]; xs stays usable
+let owned = List[i32].from_iter(xs)         // Phase 2: observes xs & adapts -> List[i32]; xs stays usable
+let moved = List.from_iter(xs.into_iter())  // consumes xs -> List[i32]
+// returning `views` from the function is rejected: ephemeral value borrowing `xs` (§22.1)
+```
+
+**`collect` is a symmetric 1-line prelude trait extension on both `Iter[T]` and `Gen[T]`:**
+
+```
+extend[T] Iter[T]:
+    pub move fn collect[C: FromIter[Materialized[T]]]() -> C:
+        C.from_iter(self)
+
+extend[T] Gen[T]:
+    pub move fn collect[C: FromIter[Materialized[T]]]() -> C:
+        C.from_gen(self)
+```
+
+Element materialization (`&Copy -> Copy`, preserving `&Resource` views) flows
+through §13.5's general iterator/generator element adaptation — requiring no
+`MaterializingIter` or `MaterializingGen` wrapper, no compiler magic, and no
+hardcoded list of target collections. Both `Iter[T]` and `Gen[T]` obey
+identical rules (dot calls and `|>` pipelines, with no `std.generators` import
+required):
+
+- **Bare generic constructor (`collect[List]()`, `collect[HashSet]()`,
+  `collect[HashMap]()`, `collect[Ring]()`):** Completed by the general
+  bare-constructor completion rule (§11.2b) from `C: FromIter[Materialized[T]]`,
+  with all `impl` bounds (`Key`, `Ord`, etc.) checked eagerly at the call site.
+- **Concrete target (`collect[List[i32]]()`, `collect[HashMap[str, i64]]()`,
+  `collect[str]()`, `collect[String]()`, `collect[Ring[i32]]()`):** Checked in
+  full against `C: FromIter[Materialized[T]]` — including all concrete type
+  arguments of `C` — eagerly at the call site.
+- **Bare `collect()` (demand-driven, no silent default — D274):** When no
+  explicit type argument is written (`seq.collect()`, `seq |> collect()`,
+  `seq |> collect`), `C` is inferred solely from an independently established
+  expected type on the call's result (`let s: HashSet[str] = xs |> collect()`,
+  `let xs: List[i64] = fibonacci() |> take(10) |> collect()`). When no expected
+  type determines `C`, bare `collect()` is a compile error on **both**
+  iterators and generators — it never silently defaults to `List`. Because
+  `collect()` is explicitly spelled, this is consistent with D44 (§13.3): a
+  typed binding alone still never collects (`let ks: List[K] = m.keys()`
+  remains a type error).
+- **Push-generator guarantees preserved:** Collecting a `Gen[T]` runs directly
+  through `each` (never `pull()`), allocates no fiber stack, works in
+  `no_runtime` builds, propagates may-suspend effects for generators whose body
+  `.await`s (§14.3), materializes `Copy` views of a generator's own locals
+  (e.g., `labels(3) |> collect[List]()` produces owned `List[str]`), and
+  preserves full view-origin escape checking for non-`Copy` resource views.
+
+**Standard library `FromIter` implementations (all push-first via `from_gen` only):**
+
+| Target type | Implementation | Bounds / notes |
+|-------------|----------------|----------------|
+| `List[T]` | `impl[T] FromIter[T] for List[T]` | Preserves element order |
+| `HashSet[T]` | `impl[T: Key] FromIter[T] for HashSet[T]` | Insertion order; duplicate elements keep first position |
+| `BTreeSet[T]` | `impl[T: Ord] FromIter[T] for BTreeSet[T]` | Ascending `Ord` order |
+| `HashMap[K, V]` | `impl[K: Key, V] FromIter[(K, V)] for HashMap[K, V]` | Insertion order; later duplicate keys overwrite value in place |
+| `BTreeMap[K, V]` | `impl[K: Ord, V] FromIter[(K, V)] for BTreeMap[K, V]` | Ascending `Ord` key order; later duplicate keys overwrite value |
+| `str` (`String`) | `impl FromIter[str] for str` | Joins valid UTF-8 strings in order (`String` is an alias for `str`, §15.1); `str` does **not** implement `FromIter[u8]` or `FromIter[u32]` |
+
+**Collecting into `str` and byte buffers:** `str` guarantees valid RFC 3629
+UTF-8 (§15.1), so it implements `FromIter[str]` only. Collecting raw `u8`
+bytes or `u32` code points directly into `str` or `String` is a compile-time
+error: collect raw bytes into `List[u8]` (`collect[List]()`) and decode
+explicitly with `str.from_utf8(bytes)` (`Result[str, Utf8Error]`),
+`str.from_utf8_view(bytes)` (`Result[&str, Utf8Error]`), or
+`str.from_utf8_lossy(bytes)` (`str`), or build via `StringBuilder.push_char`.
+
+**User collections:** Any user type implements `from_gen` once and gets
+`collect[MyColl]()`, `collect[MyColl[T]]()`, demand-typed `collect()`,
+`MyColl.from_iter(...)`, and `MyColl.from_gen(...)` automatically for both
+iterators and push generators:
+
+```
+type Ring[T] { items: List[T] }
+
+impl[T] FromIter[T] for Ring[T]:
+    fn from_gen[G: Gen[T]](g: G) -> Ring[T]:
+        var out: List[T] = []
+        for x in g:
+            out.push(x)
+        Ring { items: out }
+
+let r1 = [1, 2, 3] |> map(it * 2) |> collect[Ring]()       // Ring[isize] (pull Iter)
+let r2: Ring[i32] = [1i32, 2i32] |> collect()              // Ring[i32] (demand-typed Iter)
+let r3 = fibonacci() |> take(5) |> collect[Ring]()         // Ring[i64] (zero-fiber push Gen)
+let r4: Ring[i64] = fibonacci() |> take(5) |> collect()    // Ring[i64] (demand-typed Gen)
+```
 
 **Iterators just work — for every library, not just the stdlib.**
 The mechanism is the `@[iter_of_self]` attribute on an
@@ -108,7 +286,221 @@ falls back to conservative borrowing (the iterator value itself is
 treated as holding the borrow), which is safe but may reject patterns
 the attribute would allow.
 
-*§13.3 Collection Operations (Standard Library) moved to `docs/spec/stdlib/collection-operations.md`.*
+### 13.3 Collection Operations (Standard Library)
+
+The collection surface is one integrated design at three altitudes:
+literals (§4.3c) when the elements are known, comprehensions (§13.6)
+when iteration has a shape, and these pipeline operations for
+everything else. The operation set is deliberately lodash-grade —
+grouping, chunking, deduplication, and partitioning are standard
+vocabulary, not exotica — and everything funnels through the same
+`collect[C]` targets the literals and comprehensions use.
+
+**Transformations** (lazy, produce iterators):
+
+| Operation | Description |
+|-----------|-------------|
+| `map(fn(T) -> U)` | Transform each element |
+| `filter(fn(&T) -> bool)` | Keep matching elements |
+| `filter_map(fn(T) -> Option[U])` | Transform + filter |
+| `flat_map(fn(T) -> C)` (`C: IntoIter[U]`) | Map then flatten (observes `&Coll`, consumes owned `Coll` or `Iter`) |
+| `flatten()` (`T: IntoIter[U]`) | Flatten nested iterables or iterators |
+| `take(n)` | First n elements |
+| `skip(n)` | Skip first n (D186; `drop` is the prelude's release form) |
+| `take_while(fn(&T) -> bool)` | Take while predicate holds |
+| `skip_while(fn(&T) -> bool)` | Skip while predicate holds |
+| `zip(R: Iter[U])` | Pair with another iterator or observed sequence (`&Self: IntoIter`, never implicitly consumed; §13.5, D186) |
+| `enumerate()` | Attach index |
+| `chain(R: Iter[T])` | Concatenate with another iterator or observed sequence (`&Self: IntoIter`; §13.5, D186) |
+| `peekable()` | Allow lookahead |
+| `chunks(n)` | Fixed-size groups |
+| `windows(n)` | Sliding window |
+| `dedup()` | Remove consecutive duplicates |
+| `unique()` | Remove all duplicates |
+| `intersperse(sep)` | Insert separator |
+| `scan(init, fn(S, T) -> (S, U))` | Stateful map |
+| `step_by(n)` | Every nth element |
+| `zip_with(R: Iter[U], fn(T, U) -> V)` | Zip and transform in one step (`&Self: IntoIter`; §13.5, D186) |
+
+**Consumers** (eager, produce final value):
+
+| Operation | Description |
+|-----------|-------------|
+| `collect[C]()` / `collect()` | Build any `C: FromIter[Materialized[T]]` (§13.2b); bare `collect()` requires an expected type (no silent `List` default, D274); concrete `C` is checked in full and bare generic constructors complete via §11.2b |
+| `reduce(fn(T, T) -> T)` | Reduce with first element as initial |
+| `fold(init, fn(U, T) -> U)` | Fold with explicit initial |
+| `sum()` / `product()` | Arithmetic aggregation |
+| `count()` | Count elements |
+| `min()` / `max()` | Extremes |
+| `min_by(fn(&T) -> K)` / `max_by(fn(&T) -> K)` | Extremes by key (`K: Ord`; `T` need not be `Ord`, D268) |
+| `min_with(cmp)` / `max_with(cmp)` | Extremes by custom comparator `fn(&T, &T) -> i32` (D268) |
+| `find(fn(&T) -> bool)` | First match |
+| `position(fn(&T) -> bool)` | Index of first match |
+| `any(pred)` / `all(pred)` / `none(pred)` | Boolean tests |
+| `for_each(fn(T))` | Side effect per element |
+| `join(sep)` | Join as string |
+| `sorted()` / `sorted_by(fn(&T) -> K)` / `sorted_with(cmp)` | Collect and sort naturally, by key (`K: Ord`), or by comparator (D268) |
+| `group_by(fn(&T) -> K)` | Group into buckets |
+| `partition(fn(&T) -> bool)` | Split by predicate |
+| `unzip()` | Separate pairs |
+
+**Standalone iterator constructors** (not methods on existing iterators):
+
+| Constructor | Description |
+|-------------|-------------|
+| `Iter.empty()` | Empty iterator |
+| `Iter.once(value)` | Single element |
+| `Iter.repeat(value)` | Infinite repetition |
+| `Iter.unfold(init, fn(S) -> Option[(T, S)])` | Generate from state |
+| `Iter.from_fn(fn() -> Option[T])` | Generate from closure |
+
+**Examples:**
+```
+let total = numbers.iter() |> fold(0, (acc, x) => acc + x)
+
+let words = lines.iter()
+    |> flat_map(line => line.split(" "))
+    |> collect[List]()
+
+let (adults, minors) = people.iter()
+    |> partition(p => p.age >= 18)
+
+// zip_with: combine two iterators with a function
+let distances = xs.iter()
+    |> zip_with(ys, (x, y) => (x - y).abs())
+    |> collect[List]()
+
+// unfold: generate sequence from state
+let powers_of_2 = Iter.unfold(1, n => Some((n, n * 2)))
+    |> take(10) |> collect[List]()
+// [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+
+let report = transactions.iter()
+    |> filter(t => t.amount > 100.0)
+    |> sorted_with((a, b) => b.date.cmp(a.date))
+    |> take(10)
+    |> map(t => f"{t.date}: ${t.amount}")
+    |> join("\n")
+```
+
+**Sequence ends (D117).** On a `List`, a slice or a fixed array:
+
+| Operation | Description |
+|-----------|-------------|
+| `first()` | `Option` of the first element |
+| `last()` | `Option` of the last element |
+| `rest()` | The elements after the first; empty for an empty sequence |
+| `shape()` | The dimensions, outermost first (D119): a compile-time constant `[isize; k]` on a fixed array (`[2, 3]` for `[T; 2, 3]`); on a `List[[T; 3]]`, `[len, 3]`, the outer entry known at run time |
+
+`xs.first()` and `xs.rest()` are the expression forms of `[first, ..rest]`
+(§9.7), with its modes, selected by the receiver's syntax (§9.5, D117). On a
+place, `first()` and `last()` give `Option[&T]` and `rest()` a `[]T` view. On
+an owned receiver (a temporary, or `move xs`), `first()` and `last()` give
+`Option[T]`, and `rest()` gives the owned remainder: for a `List`, a `List[T]`
+sharing its buffer; for a fixed array, `[T; N-1]`. `rest()` is O(1) on a
+place and on an owned `List`. Indexing an empty sequence (`xs[0]`) panics;
+`first()` answers `None`.
+
+**Lookup observes; removal transfers (D22).**
+
+Every owning keyed map in the standard library, including `HashMap[K, V]`
+and `BTreeMap[K, V]`, has one uniform lookup contract:
+
+| Method | Signature | Ownership |
+|--------|-----------|-----------|
+| `get` | `(self: &Self, key: K) -> Option[&V]` | Borrows map-owned storage |
+| `remove` | `(mut self: Self, key: K) -> Option[V]` | Transfers ownership out |
+
+`get` returns `Option[&V]` for every `V`, including `Copy` values. Its return
+type does not vary by generic instantiation. The returned view originates in
+the map receiver, not in the transient key argument, and remains valid only
+while that storage remains unmutated.
+
+`remove` is the ownership-transfer operation. A successfully removed value is
+independent of subsequent mutation or destruction of the map. A separately
+named copying or cloning convenience may produce an owned value, but `get`
+itself never changes return shape according to whether `V` implements `Copy`.
+
+`List`, string, array, and slice indexing or lookup APIs are not
+restandardized by D22. The general rules of §3.8, §9.7, §10, and §21.1 apply
+to their existing signatures exactly as written. Any change to those
+signatures is a separate ruling, provisionally identified as a D23 candidate.
+`SlotMap.get` already has the uniform `Option[&T]` contract specified by §6.2
+and therefore participates in D22 without an API change.
+
+**Insertion order and a seeded hash (D96).** A `HashMap` or `HashSet`
+iterates in insertion order: an entry keeps the position of its first
+insertion, an insert of a key already present replaces its value in place,
+and a removal leaves the rest in order. The order is the same run to run
+and host to host, because it depends on the order of insertions, not on
+hash values. The hash is seeded once per process from the runtime's
+randomness capability: it protects a map whose keys an adversary chooses
+from degrading to quadratic time, and is otherwise unobservable; a
+deterministic replay records the seed as it records any random value.
+
+**Traversal observes; consuming iteration transfers (D44).**
+
+Every owning keyed map in the standard library, including `HashMap[K, V]`
+and `BTreeMap[K, V]`, has one uniform traversal contract:
+
+| Method | Signature | Yields | Ownership |
+|--------|-----------|--------|-----------|
+| `iter` | `(self: &Self) -> MapIter[K, V]` | `(&K, &V)` | Borrows map-owned storage |
+| `keys` | `(self: &Self) -> MapKeys[K, V]` | `&K` | Borrows map-owned storage |
+| `values` | `(self: &Self) -> MapValues[K, V]` | `&V` | Borrows map-owned storage |
+| `into_iter` | `(move self: Self) -> MapIntoIter[K, V]` | `(K, V)` | Consumes the map |
+| `into_keys` | `(move self: Self) -> MapIntoKeys[K, V]` | `K` | Consumes the map; values are dropped |
+| `into_values` | `(move self: Self) -> MapIntoValues[K, V]` | `V` | Consumes the map; keys are dropped |
+| `drain` | `(mut self: Self) -> MapDrain[K, V]` | `(K, V)` | Transfers every entry out; the map remains, empty |
+
+The observing iterators are concrete ephemeral structs (§13.1): usable in the
+scope that made them, not stored, and they do not outlive the map. Their
+views originate in the map receiver and remain valid only while that storage
+remains unmutated, exactly as for `get`. Their signatures do not vary by
+generic instantiation: `keys` yields `&K` for every `K`, including `Copy`
+keys, which materialize under an owned demand by §3.8 (`let n: i32 = v`).
+
+No traversal produces a second owner of a key or a value (§2.3). An element
+leaves the map's ownership only through `remove`, `drain`, or a consuming
+iterator.
+
+An independent collection is spelled where it is wanted, because it
+allocates and requires `Clone`:
+
+```
+let names = ages.keys() |> map(it.clone()) |> collect[List]()   // List[str], owned
+let sorted = ages.keys() |> collect[List]() |> sorted()          // ephemeral List of views (§22.1 rule 7)
+```
+
+A typed binding does not collect: `let ks: List[K] = m.keys()` is a type
+error, not a request to clone. §3.8 materializes `Copy` because a copy is
+free; it never turns an annotation into an allocation. When `collect()` is
+explicitly spelled (`let ks: List[str] = m.keys().collect()`), the annotation
+selects the `FromIter` target (§13.2b, D274) without violating this rule.
+
+**HashMap convenience methods:**
+
+Beyond the standard iterator operations, `HashMap` provides
+ergonomic mutation methods:
+
+```
+// Entry API (Rust-style)
+worker_counts.entry(id).or_insert(0)
+
+// Convenience: update with default and transform
+worker_counts.update(id, 0, n => n + 1)
+// equivalent to: entry(id).or_insert(0); *entry += 1
+
+// Convenience: increment/decrement
+worker_counts.increment(id)       // .update(id, 0, n => n + 1)
+worker_counts.decrement(id)       // .update(id, 0, n => n - 1)
+
+// Convenience: append to collection values
+event_log.append(user_id, event)  // .entry(id).or_insert(List.new()).push(event)
+```
+
+These methods cover the most common HashMap mutation patterns
+without requiring the entry API's verbose ceremony.
 
 ### 13.4 Generators (`yield`)
 
@@ -154,11 +546,19 @@ trait Gen[T]:
 
 `each` calls `body` once per element, in order, and stops as soon as
 `body` returns `false`. `for x in g:` consumes `g` through `each`. The
-pipeline stages of §13.3 that visit elements in order (`map`, `filter`,
-`take`, `collect`, and the like) accept a `Gen[T]`; a stage that steps a
-sequence itself (`zip`, `peekable`, a bare `next()`) takes an `Iter[T]`
-(see **Pulling** below). Application code never writes
-`each`; implementing `Gen[T]` by hand is library-maintainer work.
+ordered pipeline stages `map`, `filter`, `take`, and `collect` are provided
+directly on `Gen[T]` in the prelude (`extend[T] Gen[T]:` in `std.traits`,
+requiring no `use std.generators` import), so generator pipelines and
+iterator pipelines coexist seamlessly in the same file. `collect` dispatches
+through `FromIter[Materialized[T]]` (§13.2b), so `g |> collect[Target]()`,
+`g.collect[Target]()`, and demand-typed `g |> collect()` work for every
+standard or user-defined `FromIter` target directly over `each` with zero
+fiber allocation, work in `no_runtime` builds, materialize local-view `Copy`
+yields, propagate `.await` suspension effects, and reject undemanded bare
+`collect()` (no silent `List` default). A stage that steps a sequence itself
+(`zip`, `peekable`, a bare `next()`) takes an `Iter[T]` (see **Pulling**
+below). Application code never writes `each`; implementing `Gen[T]` by hand
+is library-maintainer work.
 
 **`yield`.** `yield e` hands `e` to the consumer and continues after
 the consumer's body has run. When the consumer has stopped — `break`,
@@ -248,15 +648,20 @@ for Some(item) in optional_items:
 ```
 
 **Implicit iteration:** When the expression after `in` implements
-`Iter[T]` directly (e.g., ranges, iterators), it is used as-is.
-When it does not implement `Iter[T]` but has an `.iter()` method
-that returns an `Iter[T]`, the compiler inserts `.iter()`
-automatically:
+`Iter[T]` directly (or `Gen[T]` / `Receiver[T]`), it is used as-is.
+Otherwise, if its shared view `&Self` (peeling excess `&` layers when the
+expression is already a shared view `&...&S`, preserving view origin)
+implements `IntoIter[T]`, the compiler iterates it by taking a shared view
+and calling `IntoIter.into_iter()` on that view. Implicit iteration **never**
+selects a consuming `impl IntoIter[T] for Self` on an owned collection — not
+even when the expression is a temporary (preserving D33 and D266). Consuming
+a collection always remains spelled (`.into_iter()`):
 
 ```
 // These are equivalent:
-for item in my_list:           // compiler inserts .iter()
-for item in my_list.iter():    // explicit (also valid)
+for item in my_list:                // observes via (&my_list).into_iter()
+for item in my_list.iter():         // explicit observing shorthand (also valid)
+for item in (&my_list).into_iter(): // explicit trait spelling
 
 // For place-based or consuming iteration, be explicit:
 for item in my_list.iter_place():  // yields ListSlot handles for in-place mutation
@@ -264,42 +669,201 @@ for item in my_list.into_iter():   // consuming (moves elements)
 ```
 
 `for pattern in expr: body` desugars to calling `next()` in a loop.
-The implicit `.iter()` insertion means `for x in collection:`
-borrows the collection immutably — the collection remains valid
-after the loop. A list's `iter()` is `ListIter[T]`, a view of the list
-and a position whose `next()` yields `&T` through the element place
-(§2.3: traversal observes); a Copy element reads through the view
-wherever a value is demanded (§3, D139), so `for x in xs.iter()`,
-`map(it * 2)` and `filter(it % 2 == 1)` see the value.
+Observing through `&Self: IntoIter` means `for x in collection:` borrows the
+collection immutably — the collection remains valid after the loop. A list's
+observing iterator (`(&List[T]).Iter`) is `ListIter[T]`, an ephemeral view
+of the list and a position whose `next()` yields `&T` through the element
+place (§2.3: traversal observes); a `Copy` element reads through the view
+wherever a value is demanded (§3.8, D139), so `map(it * 2)` and
+`filter(it % 2 == 1)` see the value.
 
-**A pipeline iterates a sequence (D142).** The same rule applies to the
-left of `|>`: when the stage is no method of the value but is one of the
-iterator its `.iter()` returns, the pipeline iterates the value, the same
+**`for` element binding rule:** Given an iterator yielding element type `E`:
+
+- If `E` is an owned value (e.g., from `into_iter()` or a range), the loop
+  pattern binds `E` directly.
+- If `E` is a shared view `&U` (or a tuple of shared views such as `(&K, &V)`
+  from a map iterator), each view component follows the plain-bits rule:
+  when `U` is a plain-bits type (`Copy` with no drop glue and carrying no
+  view — integers, floats, `bool`, plain-bits structs), the loop variable
+  binds the value `U` directly (`for x in ints` binds `x: i32`; `for p in pts`
+  binds `p: Pt`); when `U` needs drop (including `str`, collections, and
+  `Drop`/resource types) or carries a view, the loop variable binds the
+  shared view `&U` borrowing from the iterated collection (`for s in strs`
+  binds `s: &str`; `for f in files` binds `f: &File`; `for (k, v) in map` on
+  `HashMap[str, i32]` binds `k: &str`, `v: i32`).
+- Note the deliberate contrast with `let` (§3.8): `let s = strs[0]` takes an
+  owned `str` because a `let` binding outlives the statement and must not pin
+  a borrow on `strs`, whereas a `for` loop binding is strictly
+  iteration-scoped while the loop already holds a shared view of the
+  collection; binding `s: &str` avoids per-iteration atomic retain/release
+  traffic across every loop over strings or collections, while §3.8 (D139)
+  still materializes owned `str` wherever an owned demand appears inside the
+  loop body (`out.push(s)`, `let owned: str = s`).
+- This rule applies uniformly to built-in sequences, all standard collections
+  (including `HashSet`, `BTreeMap`, `BTreeSet`), borrowed collections
+  (`for x in &ints`), and user collections implementing `IntoIter` on `&Self`.
+
+**A pipeline iterates a sequence (D142).** The same rule applies to the left
+of `|>`: when the stage is no method of the value (and the value does not
+implement `Iter` directly), if its shared view `&Self` implements `IntoIter`
+and the resulting observing iterator has an applicable method for the stage,
+the pipeline iterates the value through `(&value).into_iter()` — the same
 traversal at another altitude (`rest |> filter(it < pivot)` over a slice,
-`xs |> map(it * 2)` over a List). A slice has `iter()`: the view iterator
-a List has, over the slice's elements (§13.1). Collecting views of value
-elements builds a list of the values (D111, D139): a view of a value
-carries nothing but the value, so `collect[List]()` over `rest`'s views is
-a `List[isize]`, never a list of borrows into `rest`; views of resources
-stay views, since those have identity. A range is a sequence too: `(0..n)
-|> map(it * 2)` iterates it through its `iter()` (§4.7); `for i in 0..n`
-is the counter loop it always was.
+`xs |> map(it * 2)` over a `List`). Collecting views of value elements builds
+a list of the values (D111, D139): a view of a value carries nothing but the
+value, so `collect[List]()` over `rest`'s views is a `List[isize]`, never a
+list of borrows into `rest`; views of resources stay views, since those have
+identity. A range is a sequence too: `(0..n) |> map(it * 2)` iterates it
+through its observing iterator (§4.7); `for i in 0..n` is the counter loop
+it always was.
+
+**Materializing iterator elements (`Materialized[T]`).** D142's policy is
+not special to `collect`: any standard-library or user-written generic
+iterator consumer states it with the built-in type operator
+`Materialized[T]` (§3.8b). A consumer returning `List[Materialized[T]]`,
+`Option[Materialized[T]]`, or a tuple of `Materialized[...]` detaches
+views of `Copy` values (`&str` → `str`, `&i32` → `i32`, `(&str, &i32)` →
+`(str, i32)`), keeps views of non-`Copy` resources borrowed (`&File` →
+`&File`, `(&str, &File)` → `(str, &File)`), and moves owned resources
+(`File` → `File`), in work bounded by the static shape of the type with no
+traversal of a runtime collection and no heap allocation. A generic
+consumer written with plain `-> List[T]` preserves the iterator's element
+type `T` unchanged (so over `local.iter()` it produces `List[&str]`).
 
 **A method call iterates a sequence (D266).** When a method call names no
 method of a sequence and names an applicable method of the iterator its
-canonical observing `.iter()` returns, the call iterates, as `for` and `|>`
-do. The result is the iterator method's result: nothing is implicitly
+shared view's `IntoIter.into_iter()` returns — whether an inherent method of
+the concrete iterator type or an extension method in scope on the concrete
+iterator type or on `Iter[T]` (§9.5, §11.4) — the call iterates, as `for` and
+`|>` do. The result is the iterator method's result: nothing is implicitly
 collected. A call that names one of the sequence's own methods never falls
 back to the iterator. Consuming and mutable traversal of the underlying
-sequence remain explicit. All ownership, ephemerality and escape rules are
-those of the spelled iterator call.
+sequence remain explicit — a temporary receives no different meaning from a
+named binding. All ownership, ephemerality and escape rules are those of the
+spelled `(&seq).into_iter()` call.
 
-`xs.map(f)` is `xs.iter().map(f)`, and `List` still has no eager `map`,
+`xs.map(f)` is `(&xs).into_iter().map(f)`, and `List` still has no eager `map`,
 `filter` or `fold`.
 
-For a keyed map, `for (k, v) in map:` is `for (k, v) in map.iter():`, so
-`k: &K` and `v: &V`. `for (k, v) in map.into_iter():` consumes the map and
-binds `k: K`, `v: V`.
+**`Iter`-constrained arguments never consume implicitly (D186, D33, D65):**
+At any call (free function, inherent method, trait method, or extension
+method — including `zip`, `chain`, `zip_with`, and any user-defined function
+such as `extend[T] Iter[T]: move fn interleave[R: Iter[T]](other: R)` or
+`fn merge[T, A: Iter[T], B: Iter[T]](a: A, b: B)`), when direct call
+resolution does not apply and an argument `arg` is passed to a parameter
+whose type is a generic parameter constrained by `Iter[E]` (`R: Iter[E]` or
+`where R: Iter[E]`): if `arg` does not already implement `Iter` and its
+shared view `&Arg` (peeling excess `&`, preserving origin) implements
+`IntoIter[U]`, the compiler observes `arg` via `(&arg).into_iter()`. This
+rule names no library functions, never fires on parameters without an `Iter`
+bound, and **never** selects a consuming `impl IntoIter for Coll` — whether
+`arg` is a named binding or a temporary. Passing an owned iterator
+(`ys.into_iter()`, `other_iter`) passes it directly by value. Consequently:
+- `xs |> zip(ys)` and `xs |> interleave(ys)` observe `ys` (yielding `&B`);
+  `ys` remains valid.
+- `xs |> zip(make_list())` observes the temporary for the statement (binding
+  the resulting ephemeral iterator past the statement is rejected, §21.1).
+- `xs |> zip(ys.into_iter())` consumes `ys` because `.into_iter()` is
+  spelled, yielding owned `B`.
+- `fs1.into_iter() |> chain(fs2)` for non-`Copy` resources (`List[File]`,
+  `List[BTreeMap[K, V]]`) is rejected at the call site: `fs1.into_iter()`
+  yields owned `File` while observed `fs2` yields `&File`, and `&File` cannot
+  adapt to `File` (Law 5, Law 6). Write `fs1.into_iter() |> chain(fs2.into_iter())`
+  to consume both, or `fs1 |> chain(fs2)` to observe both.
+
+**Iterator and generator element adaptation (Law 2, phase two):** At any call
+site (free function, inherent/trait/extension method, or pipeline) where an
+argument implementing `Iter[From]` (directly or after `Iter`-parameter
+observation above) or `Gen[From]` is passed to a generic parameter constrained
+by `Iter[To]` or `Gen[To]` (`I: Iter[To]`, `where I: Iter[To]`,
+`impl Iter[To]`, `G: Gen[To]`, `where G: Gen[To]`, or `impl Gen[To]`), if `To`
+is **independently known** and `From != To`, the argument satisfies `Iter[To]`
+or `Gen[To]` whenever `From` converts to `To` by §3.8 D139 — including
+reference peeling (`&&U` → `&U` for values and resources alike), `Copy` view
+materialization (`&...&U` → `U` when `U: Copy`, covering plain bits, `str`,
+value structs, and D120 `Copy` collections such as `List[V]`, `HashMap[K, V]`,
+`HashSet[V]`), and recursive componentwise conversion of built-in structural
+carriers (`Option`, `Result`, fixed-arity tuples) — or whenever `To` is
+`Materialized[From]` (§3.8b, including when `From` is an unbound generic type
+parameter inside a generic body). When `From == To` after substitution, no
+adapter wrapper is emitted (exact pass-through).
+
+The rule is subject to the following boundaries:
+
+- **Known target element type only (Law 2, phase two).** `To` must be
+  independently established before `Iter`/`Gen`-bound inference — by the
+  receiver (e.g., `extend[T] Iter[T]: move fn chain[R: Iter[T]]`, `C.from_iter`
+  on `C: FromIter[E]`, `List[i32].from_iter(xs)`), a concrete explicit type
+  argument, a concrete bound (`fn sum_all[I: Iter[i32]](src: I)`,
+  `fn consume_gen[G: Gen[str]](g: G)`), a non-`Iter`/`Gen` parameter regardless
+  of argument order (`fn push_all[T, I: Iter[T]](mut out: List[T], src: I)`),
+  or `Materialized[T]` for an already-bound `T`. Adaptation never binds an
+  unknown, never rebinds an already-bound type parameter, and never breaks ties
+  between competing `Iter[T]` or `Gen[T]` arguments whose shared `T` is
+  unbound:
+  - `List.from_iter(xs)` (`xs: List[i32]`) binds `E = &i32` directly and
+    returns ephemeral `List[&i32]`; `List[i32].from_iter(xs)` has known
+    `E = i32`, observes `xs`, and returns owned `List[i32]`.
+  - `xs |> chain(ys)` (`xs, ys: List[str]`) binds `T = &str` from `xs` and
+    matches `ys` identically with zero adaptation and zero copies.
+  - `xs.into_iter() |> chain(ys)` (`xs, ys: List[str]`) binds `T = str` from
+    `xs.into_iter()`, observes `ys` as `Iter[&str]`, and adapts `ys` to
+    `Iter[str]`, yielding owned `str` while keeping `ys` alive (borrowed
+    ephemerally for the lifetime of the chained iterator).
+  - `ys |> chain(xs.into_iter())` (`xs, ys: List[str]`) binds `T = &str` from
+    `ys` and is **rejected** at the call site: an iterator yielding owned
+    `str` cannot adapt to `Iter[&str]` (returning a view of a temporary
+    yielded by `next()` would dangle), and Law 2 never rebinds the receiver's
+    `T`. Write `ys.into_iter() |> chain(xs.into_iter())`, `ys |> chain(xs)`,
+    or `(ys |> map(it)) |> chain(xs.into_iter())`.
+  - `merge(xs.into_iter(), ys)` and `merge(ys, xs.into_iter())` against
+    `fn merge[T, A: Iter[T], B: Iter[T]](a: A, b: B)` are both rejected
+    symmetrically because neither argument independently establishes `T`.
+- **Language-defined unnameable adapter type.** The adapted iterator or
+  generator has a language-defined, unnameable type (like a closure's type)
+  implementing only `Iter[To]` or `Gen[To]`, preserving §13.2 one-`Iter`-per-`Self`
+  coherence. User-facing diagnostics and inferred-type prints format it as
+  `impl Iter[To]` or `impl Gen[To]`, never an internal compiler type name. A
+  generic function returning its bounded type parameter (`fn id_iter[I: Iter[str]](src: I) -> I`)
+  returns the adapted type cleanly.
+- **Composition and first-failed-step diagnostics.** Implicit `Iter`-parameter
+  observation (above), element adaptation, and §11.2b bare-constructor
+  completion compose in a single call in that order: observing `(&arg).into_iter()`
+  runs first, element adaptation runs second, and bare-constructor completion
+  runs third. When a multi-step call fails, the compiler reports the first step
+  that failed (for example, a non-iterable value fails on `Iter`, a non-`Copy`
+  `&Res` against `Iter[Res]` fails on element adaptation naming `.into_iter()`,
+  and only when both succeed does an unsatisfied bare constructor fail on §11.2b).
+- **Exact D139 / `Materialized` conversions only.** Numeric widenings
+  (`Iter[i32]` → `Iter[i64]`, `Gen[i32]` → `Gen[i64]`), `Option` value lifting
+  (`Iter[T]` → `Iter[Option[T]]`), `From` → `&From` borrowing, non-`Copy`
+  resource materialization (`Iter[&File]` → `Iter[File]`), and `IntoIter[To]`
+  bounds are outside this rule.
+- **Zero-overhead, origin-preserving semantics.** An adapted iterator or
+  generator wraps the inner value by value with zero heap allocation,
+  converting each yielded element by §3.8 / §3.8b in `next()` or `each()`. It
+  preserves the inner value's ephemerality and borrow origins (including
+  partial-resource carriers such as `(&str, &File)` → `(str, &File)`).
+
+**Nested ownership in `flatten` and `flat_map`:** `flatten()` and
+`flat_map(f)` constrain the inner element type `C` directly by
+`C: IntoIter[U]` and store `pending: Option[C.Iter]`. Ownership follows the
+outer iterator's element type with no special cases:
+- `groups |> flatten` iterates `groups` as `&List[File]`; `&List[File]`
+  implements `IntoIter[&File]`, so `flatten` observes each inner list and
+  yields `&File` (ephemeral, zero allocation, zero copy).
+- `groups.into_iter() |> flatten` iterates `groups` as owned `List[File]`;
+  `List[File]` implements `IntoIter[File]`, so `flatten` consumes each inner
+  list via plain moves and yields owned `File`.
+- `groups |> flat_map(g => g)` receives `g: &List[File]` and observes it
+  (`&List[File]: IntoIter[&File]`, yields `&File`); `xs |> flat_map(x =>
+  make_list(x))` receives an owned `List[U]` returned by `f` and consumes it
+  (`List[U]: IntoIter[U]`, yields `U`).
+
+For a keyed map, `for (k, v) in map:` observes through `(&map).into_iter()`
+and binds `k` and `v` under the element binding rule above (`&K` / `&V`,
+with plain-bits components bound by value). `for (k, v) in map.into_iter():`
+consumes the map and binds owned `k: K`, `v: V`.
 
 Pattern matching uses the same pattern language as `let` and `match`.
 Irrefutable patterns bind every element. Refutable patterns are
@@ -832,9 +1396,10 @@ let evens = [x for x in 0..100 if x % 2 == 0]
 let coords = [(x, y) for x in 0..3 for y in 0..3 if x != y]
 // List[(i32, i32)]: [(0,1), (0,2), (1,0), (1,2), (2,0), (2,1)]
 
-// Expected type selects the target collection:
+// Expected type selects any FromIter target — built-in or user-defined:
 let words: HashSet[str] = [w.clone() for w in tokens]
 let ordered: BTreeSet[i32] = [x for x in xs if x > 0]
+let r: Ring[i32] = [x * 2 for x in xs]
 
 // Map form: key-colon-value builds a map (HashMap by default)
 let index = [w.clone(): i for (i, w) in vocab.enumerate()]
@@ -865,10 +1430,21 @@ the allocation is inherent to what you're asking for, and the syntax
 makes it clear.
 
 Comprehensions are pure sugar over the pipeline operations of §13.3
-and `collect[C]` — the same machinery, three altitudes: literals
-(§4.3c) for known elements, comprehensions for shaped iteration,
-pipelines for everything else. For lazy evaluation, use pipeline
-syntax with iterators directly.
+and `FromIter` (`C.from_gen(...)`, matching `collect[C]`) — the same
+machinery, three altitudes: literals (§4.3c) for known elements,
+comprehensions for shaped iteration, pipelines for everything else. For
+lazy evaluation, use pipeline syntax with iterators directly. Element
+comprehensions resolve the expected target type `C` against
+`FromIter[Elem]` and map comprehensions resolve `C` against
+`FromIter[(K, V)]` (with `Materialized` adaptation for views, D139).
+When no outer target is demanded, element comprehensions default to
+`List` and map comprehensions default to `HashMap` because the bracket
+syntax already names the collection-literal family (§4.3c, D113),
+unlike bare `collect()` (§13.2b, D274), which has no default target.
+Any stdlib or user type implementing `FromIter` for the yielded element
+or `(K, V)` pair is a valid target; if a demanded target type does not
+implement `FromIter` for that element type, compilation fails with a
+diagnostic naming `FromIter`.
 
 For duplicate keys in a map comprehension, later elements win
 (last-write semantics, matching repeated `insert`).

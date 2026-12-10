@@ -585,7 +585,10 @@ a value out of range saturates to `T`'s minimum or maximum, and NaN gives
 rounds to nearest, ties to even; a value too large for the narrower float
 becomes ±infinity (D125). From text to a type that implements `Parse` it is
 the conversion of §15.5, and the one cast that can fail: text that spells
-no value of the type is a panic. Every other cast is unchanged.
+no value of the type is a panic. Raw byte sequences (`[]u8`, `[]mut u8`,
+`List[u8]`, `[u8; N]`) carry no UTF-8 guarantee and do not convert to `str`
+with `as` (§15.6, D204); decode explicitly with `str.from_utf8`,
+`str.from_utf8_view`, or `str.from_utf8_lossy`. Every other cast is unchanged.
 
 #### 4.2.7 Comparison Operators and Chaining
 
@@ -1265,7 +1268,7 @@ let name = token.as_tstr_ref()?.to_upper()
 let strings = tokens.iter()
     |> filter(t => t.is_tstr())
     |> map(t => t.as_tstr_ref().unwrap())
-    |> collect()
+    |> collect[List]()
 ```
 
 For variants with multiple fields, `.as_variant()` returns
@@ -1312,7 +1315,7 @@ let v = f32x4(1, 2, 3, 4)       // f32x4 is Vector[f32, 4]
 ```
 
 **Layout.** A vector has the target's representation for that shape,
-recorded in the ABI document (`docs/spec/abi/with-abi.md`). On every
+recorded in the ABI document (`docs/abi/with-abi.md`). On every
 supported target `N × size(T)` rounds up to a power of two, so a
 non-power-of-two `N` is legal in the generic (`Vector[f32, 3]` is 16
 bytes and 16-aligned, as clang's `ext_vector_type(3)` is) but has no

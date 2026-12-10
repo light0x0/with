@@ -11,7 +11,7 @@ fn so_join(left: &str, right: &str) -> str:
     if left.ends_with("/"): left ++ right else: left ++ "/" ++ right
 
 fn so_abs(root: &str, path: &str) -> str:
-    if path.len() > 0 and path[0] == '/': return path.clone()
+    if (path.len() > 0 and (path[0] == '/' or path[0] == '\\')) or (path.len() >= 3 and path[1] == ':' and (path[2] == '/' or path[2] == '\\')): return path.clone()
     so_join(root, path)
 
 pub fn run_sema_order_check_action(ctx: ActionCtx) -> i32:
@@ -27,6 +27,10 @@ pub fn run_sema_order_check_action(ctx: ActionCtx) -> i32:
     args.push("tools/sema_order_check.with")
     args.push(compiler.clone())
     args.push(so_abs(root, out_dir))
+    for a in ctx.args():
+        if a.starts_with("sample="):
+            args.push("--sample")
+            args.push(a.slice(7, a.len()))
     let out_rel = so_join(out_dir, "check.stdout")
     // The tool bounds each check it starts (120 s); this bound is only for a
     // tool that hangs. At ten minutes it failed every machine slower than

@@ -12,6 +12,16 @@ decision supersedes an earlier one, say so in both.
 
 ## Decisions
 
+- [D278 — A regular expression matches characters, never bytes; `u` is retired; an engine error is a panic (delegated under D237; amends §15.8)](2026-12-10-D278-a-regular-expression-matches-characters.md)
+- [D277 — vx (placement, machines and regions as language features) is rejected; the three proposals are deleted (ruled)](2026-12-10-D277-vx-placement-machines-and-regions-rejected.md)
+- [D276 — `str` UTF-8 invariant, literal escapes (`\x80..\xFF` rejected, `\u{H...}`), `CStr.to_owned`, §3.8 `str` → `[]u8`, `push_byte` retirement, OS I/O text/bytes split, and D112 `bearssl`/`tommyds` re-promotion (ruled; extends D112, D204, D274, D275)](2026-12-06-D276-str-utf8-invariant-literals-and-io-split.md)
+- [D275 — Campaign-scoped delegation protocol (Protocols A–E + stop list) and 2026-12-06 UTF-8 / `FromIter` sweep rulings (ruled; extends D98, D237, D274)](2026-12-06-D275-campaign-scoped-delegation-and-utf8-rulings.md)
+- [D274 — Push-first `FromIter[T]`, §11.2b bare-constructor completion, prelude `Gen[T]` stages, element adaptation (`#3804`), and `str` UTF-8 invariant (ruled; extends D44, D69, D134, D204, D272, D273; `#3747`, `#3804`, `#3813`)](2026-12-06-D274-from-iter-gen-collect-element-adaptation-and-str-utf8.md)
+- [D273 — Associated types, view-type trait impls, `IntoIter[T]`, and unified observing iteration (Stages A–C; ruled; extends D33, D142, D186, D266; amends D267)](2026-12-06-D273-into-iter-and-observing-iteration.md)
+- [D272 — `Materialized[T]` built-in type operator and §3.8 componentwise conversion of built-in structural carriers (ruled; extends D139, D142, D179, D271)](2026-12-06-D272-materialized-type-operator-and-carrier-d139.md)
+- [D271 — Callable parameter adaptation by D139 and forbidding `==`, `!=`, ordering, and `Key` on `fn(A) -> R` while keeping `extern "C" fn` (ruled; extends D96, D139)](2026-12-06-D271-callable-parameter-adaptation-and-fn-identity.md)
+- [D270 — Bootstrap via checked-in raw `bootstrap/with1.wasm` and generated C strictly from `tools/wasm2c.with` (ruled, 7 conditions; `#2363`)](2026-12-05-D270-with1-wasm-and-generated-bootstrap-c.md)
+- [D269 — PR `:battery` vs nightly/`:release-checks` tiering and parallel `battery-uat` (ruled; extends D131)](2026-12-05-D269-pr-battery-vs-nightly-tiering-and-parallel-uat.md)
 - [D268 — `_by` takes a key, `_with` takes a comparator (ruled; extends D267)](2026-12-04-D268-by-takes-a-key-with-takes-a-comparator.md)
 - [D267 — User-defined iterator pipeline stages (§9.6 Step 4) and sequence-stage naming (ruled; extends D142, Phase 2 #3747)](2026-12-03-D267-user-defined-pipeline-stages-and-naming.md)
 - [D266 — Implicit iteration applies to a method call, as it does to `for` and `|>` (ruled; extends D142, amends D168)](2026-12-03-D266-a-method-call-iterates-a-sequence.md)
@@ -55,7 +65,7 @@ decision supersedes an earlier one, say so in both.
 - [D228 — With source files use the extension `.with`; the extension governs what the toolchain discovers, never what a user names; migrated corpora are renamed and never edited (ruled)](2026-11-21-D228-with-source-files-use-the-extension-with.md)
 - [D227 — A compile-time call that crosses a package boundary reaches only a `comptime fn`; the target queries are answered by the compiler; reflection and the build API are outside the rule; a bundle carries a `comptime fn`'s body (ruled)](2026-11-21-D227-a-compile-time-call-across-a-package-boundary-reaches-a-comptime-fn.md)
 - [D226 — In-place resources: several `init` clauses each with its own `ok`, an integer literal after `ok`, an in-place resource stated in a facts file, and what the proof of a drafted one is (ruled; spec v7.77)](2026-11-21-D226-in-place-resources-several-initializers-a-literal-status-and-the-drafts-proof.md)
-- [D225 — windows-aarch64 is not a supported platform until someone asks for it: its builds are disabled and its issues are held (ruled; supersedes D137)](2026-11-20-D225-windows-aarch64-is-not-supported-until-someone-asks.md)
+- [D225 — windows-aarch64 is not a supported platform until someone asks for it: its builds are disabled and its issues are held (lifted 2026-12-08; supersedes D137)](2026-11-20-D225-windows-aarch64-is-not-supported-until-someone-asks.md)
 - [D224 — A by-value parameter is a place for a pattern; only a temporary and `move` are owned subjects (ruled)](2026-11-20-D224-a-by-value-parameter-is-a-place-for-a-pattern.md)
 - [D223 — `Type.method` names the method as a function value: the receiver is its first parameter in the method's own mode; the bound form `x.method` is refused in every mode (ruled)](2026-11-19-D223-type-method-names-the-method-as-a-function-value.md)
 - [D222 — One-liners read files and edit them in place: operands after `-n`/`-p` code are input files, `filename` and `fnr` are bound, `-i` writes back through a sibling and a rename (delegated)](2026-11-18-D222-one-liners-read-files-and-edit-them-in-place.md)

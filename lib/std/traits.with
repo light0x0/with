@@ -12,6 +12,10 @@
 use std.option
 use std.builtins
 
+impl str:
+    /// The byte length of the text.
+    pub comptime fn len() -> isize: 0
+
 /// Equality comparison (§11.7): `eq` backs `==` and `!=`; a type may
 /// override `!=` with `ne`. Both operands are observed.
 
@@ -179,12 +183,61 @@ pub trait Drop:
 pub trait Iter[T]:
     mut fn next() -> Option[T]
 
+/// Conversion into an iterator (§13.2a).
+/// Consuming collections implement `IntoIter[T] for Coll[T]`;
+/// observing collections implement `IntoIter[&T] for &Coll[T]`.
+pub trait IntoIter[T]:
+    type Iter: Iter[T]
+    move fn into_iter() -> Self.Iter
+
+impl[T, I: Iter[T]] IntoIter[T] for I:
+    type Iter = I
+    move fn into_iter() -> I: self
+
 /// Generation protocol (§13.4). `each` calls `body` once per element, in
 /// order, and stops as soon as `body` returns `false`. Every generator value
 /// implements it, and `for x in g:` consumes `g` through `each`.
 /// Implementing Gen[T] by hand is library-maintainer work.
 pub trait Gen[T]:
     move fn each(body: fn(T) -> bool)
+
+// Package-private adapter bridging any pull `Iter[T]` to push `Gen[T]` for
+// `FromIter`'s default `from_iter` method (§13.2b, D274).
+type __IterAsGen[T, I] {
+    inner: I,
+}
+
+impl[T, I: Iter[T]] Gen[T] for __IterAsGen[T, I]:
+    move fn each(body: fn(T) -> bool):
+        let { inner } = self
+        var cur = inner
+        loop:
+            match cur.next():
+                Some(x) =>
+                    if not body(x):
+                        break
+                None => break
+
+// Package-private adapter bridging a comprehension push closure to `Gen[T]`
+// for `FromIter.from_gen` (§13.6, D274).
+type __CompGen[T] {
+    push: fn(fn(T) -> bool) -> Unit,
+}
+
+impl[T] Gen[T] for __CompGen[T]:
+    move fn each(body: fn(T) -> bool):
+        let { push } = self
+        push(body)
+
+/// Collection construction protocol (§13.2b, D274). Push-first: implement
+/// `from_gen` once to support `collect[Self]()`, demand-typed `collect()`,
+/// `Self.from_gen(...)`, and `Self.from_iter(...)` across both `Gen[T]` and
+/// `Iter[T]` with zero fiber allocation.
+pub trait FromIter[T]:
+    fn from_gen[G: Gen[T]](g: G) -> Self
+    fn from_iter[I: Iter[T]](iter: I) -> Self:
+        let wrapped: __IterAsGen[T, I] = __IterAsGen { inner: iter }
+        Self.from_gen(wrapped)
 
 /// Membership test. Implement to enable `x in collection` and
 /// `x not in collection`.
@@ -241,21 +294,94 @@ impl MinMax for f64:
     fn max(other: f64) -> f64:
         if *self != *self: other else if other != other: *self else if other > *self: other else: *self
 
-// Float `abs` and `mul_add` declared in the library (#3483); their bodies call
-// the width-generic MathBuiltins `fabs` / `fma` (`llvm.fabs` / `llvm.fma` in
-// LLVM, `fabsf`/`fabs` and `fmaf`/`fma` in C).
+// Float math methods declared in the library (#3483); each lowers directly
+// to MirIntrinsic.MATH_FN (`llvm.*` or libm in LLVM, C `math.h` in `--emit-c`)
+// so user functions or globals named `log`, `exp`, `round`, `tan`, etc. never
+// shadow a float method.
 impl f32:
-    pub fn abs() -> f32: fabs(*self)
-    pub fn mul_add(a: f32, b: f32) -> f32: fma(*self, a, b)
+    pub fn abs() -> f32: 0.0f32
+    pub fn mul_add(a: f32, b: f32) -> f32: 0.0f32
+    pub fn sqrt() -> f32: 0.0f32
+    pub fn sin() -> f32: 0.0f32
+    pub fn cos() -> f32: 0.0f32
+    pub fn exp() -> f32: 0.0f32
+    pub fn exp2() -> f32: 0.0f32
+    pub fn log() -> f32: 0.0f32
+    pub fn log2() -> f32: 0.0f32
+    pub fn log10() -> f32: 0.0f32
+    pub fn floor() -> f32: 0.0f32
+    pub fn ceil() -> f32: 0.0f32
+    pub fn trunc() -> f32: 0.0f32
+    pub fn round() -> f32: 0.0f32
+    pub fn rint() -> f32: 0.0f32
+    pub fn nearbyint() -> f32: 0.0f32
+    pub fn fabs() -> f32: 0.0f32
+    pub fn pow(y: f32) -> f32: 0.0f32
+    pub fn copysign(y: f32) -> f32: 0.0f32
+    pub fn tan() -> f32: 0.0f32
+    pub fn asin() -> f32: 0.0f32
+    pub fn acos() -> f32: 0.0f32
+    pub fn atan() -> f32: 0.0f32
+    pub fn sinh() -> f32: 0.0f32
+    pub fn cosh() -> f32: 0.0f32
+    pub fn tanh() -> f32: 0.0f32
+    pub fn cbrt() -> f32: 0.0f32
+    pub fn expm1() -> f32: 0.0f32
+    pub fn log1p() -> f32: 0.0f32
+    pub fn erf() -> f32: 0.0f32
+    pub fn erfc() -> f32: 0.0f32
+    pub fn tgamma() -> f32: 0.0f32
+    pub fn lgamma() -> f32: 0.0f32
+    pub fn atan2(x: f32) -> f32: 0.0f32
+    pub fn fmod(y: f32) -> f32: 0.0f32
+    pub fn hypot(y: f32) -> f32: 0.0f32
+    pub fn fma(a: f32, b: f32) -> f32: 0.0f32
 
 impl f64:
-    pub fn abs() -> f64: fabs(*self)
-    pub fn mul_add(a: f64, b: f64) -> f64: fma(*self, a, b)
+    pub fn abs() -> f64: 0.0
+    pub fn mul_add(a: f64, b: f64) -> f64: 0.0
+    pub fn sqrt() -> f64: 0.0
+    pub fn sin() -> f64: 0.0
+    pub fn cos() -> f64: 0.0
+    pub fn exp() -> f64: 0.0
+    pub fn exp2() -> f64: 0.0
+    pub fn log() -> f64: 0.0
+    pub fn log2() -> f64: 0.0
+    pub fn log10() -> f64: 0.0
+    pub fn floor() -> f64: 0.0
+    pub fn ceil() -> f64: 0.0
+    pub fn trunc() -> f64: 0.0
+    pub fn round() -> f64: 0.0
+    pub fn rint() -> f64: 0.0
+    pub fn nearbyint() -> f64: 0.0
+    pub fn fabs() -> f64: 0.0
+    pub fn pow(y: f64) -> f64: 0.0
+    pub fn copysign(y: f64) -> f64: 0.0
+    pub fn tan() -> f64: 0.0
+    pub fn asin() -> f64: 0.0
+    pub fn acos() -> f64: 0.0
+    pub fn atan() -> f64: 0.0
+    pub fn sinh() -> f64: 0.0
+    pub fn cosh() -> f64: 0.0
+    pub fn tanh() -> f64: 0.0
+    pub fn cbrt() -> f64: 0.0
+    pub fn expm1() -> f64: 0.0
+    pub fn log1p() -> f64: 0.0
+    pub fn erf() -> f64: 0.0
+    pub fn erfc() -> f64: 0.0
+    pub fn tgamma() -> f64: 0.0
+    pub fn lgamma() -> f64: 0.0
+    pub fn atan2(x: f64) -> f64: 0.0
+    pub fn fmod(y: f64) -> f64: 0.0
+    pub fn hypot(y: f64) -> f64: 0.0
+    pub fn fma(a: f64, b: f64) -> f64: 0.0
 
-// Integer `rotate_left` and `rotate_right` declared in the library (#3483).
-// The count is taken modulo the width W (so negative counts rotate the other
-// way, matching LLVM `fshl`/`fshr` and comptime rotation), and both shift
-// counts stay strictly in `0..W` to avoid UB/poison at `n == 0`.
+// Integer bit and magnitude methods declared in the library (#3483).
+// `rotate_left`/`rotate_right` take the count modulo width W with shift counts
+// in `0..W`; `abs` returns the unsigned counterpart (§17.6a) so MIN never
+// overflows; `swap_bytes`/`popcount`/`clz`/`ctz`/`bitreverse` lower to
+// hardware bit intrinsics for <= 64-bit widths and compose from u64 halves
+// for 128-bit widths.
 impl u8:
     pub fn rotate_left(n: isize) -> u8:
         let s = (n & 7) as u32
@@ -265,6 +391,12 @@ impl u8:
         let s = (n & 7) as u32
         let r = (8 - s) & 7
         (*self >> s) | (*self << r)
+    pub comptime fn abs() -> u8: *self
+    pub comptime fn swap_bytes() -> u8: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> u8: *self
 
 impl u16:
     pub fn rotate_left(n: isize) -> u16:
@@ -275,6 +407,12 @@ impl u16:
         let s = (n & 15) as u32
         let r = (16 - s) & 15
         (*self >> s) | (*self << r)
+    pub comptime fn abs() -> u16: *self
+    pub comptime fn swap_bytes() -> u16: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> u16: *self
 
 impl u32:
     pub fn rotate_left(n: isize) -> u32:
@@ -285,6 +423,12 @@ impl u32:
         let s = (n & 31) as u32
         let r = (32 - s) & 31
         (*self >> s) | (*self << r)
+    pub comptime fn abs() -> u32: *self
+    pub comptime fn swap_bytes() -> u32: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> u32: *self
 
 impl u64:
     pub fn rotate_left(n: isize) -> u64:
@@ -295,6 +439,12 @@ impl u64:
         let s = (n & 63) as u32
         let r = (64 - s) & 63
         (*self >> s) | (*self << r)
+    pub comptime fn abs() -> u64: *self
+    pub comptime fn swap_bytes() -> u64: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> u64: *self
 
 impl u128:
     pub fn rotate_left(n: isize) -> u128:
@@ -305,6 +455,23 @@ impl u128:
         let s = (n & 127) as u32
         let r = (128 - s) & 127
         (*self >> s) | (*self << r)
+    pub comptime fn abs() -> u128: *self
+    pub comptime fn swap_bytes() -> u128:
+        let lo = (*self as u64).swap_bytes() as u128
+        let hi = ((*self >> 64) as u64).swap_bytes() as u128
+        (lo << 64) | hi
+    pub comptime fn popcount() -> i32:
+        (*self as u64).popcount() + ((*self >> 64) as u64).popcount()
+    pub comptime fn clz() -> i32:
+        let hi = (*self >> 64) as u64
+        if hi != 0: hi.clz() else: 64 + (*self as u64).clz()
+    pub comptime fn ctz() -> i32:
+        let lo = *self as u64
+        if lo != 0: lo.ctz() else: 64 + ((*self >> 64) as u64).ctz()
+    pub comptime fn bitreverse() -> u128:
+        let lo = (*self as u64).bitreverse() as u128
+        let hi = ((*self >> 64) as u64).bitreverse() as u128
+        (lo << 64) | hi
 
 impl usize:
     pub fn rotate_left(n: isize) -> usize:
@@ -319,30 +486,72 @@ impl usize:
         let s = (n & (m as isize)) as u32
         let r = (w - s) & m
         (*self >> s) | (*self << r)
+    pub comptime fn abs() -> usize: *self
+    pub comptime fn swap_bytes() -> usize: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> usize: *self
 
 impl i8:
     pub fn rotate_left(n: isize) -> i8: (*self as u8).rotate_left(n) as i8
     pub fn rotate_right(n: isize) -> i8: (*self as u8).rotate_right(n) as i8
+    pub comptime fn abs() -> u8: if *self < 0: (0 as u8) -% (*self as u8) else: *self as u8
+    pub comptime fn swap_bytes() -> i8: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> i8: *self
 
 impl i16:
     pub fn rotate_left(n: isize) -> i16: (*self as u16).rotate_left(n) as i16
     pub fn rotate_right(n: isize) -> i16: (*self as u16).rotate_right(n) as i16
+    pub comptime fn abs() -> u16: if *self < 0: (0 as u16) -% (*self as u16) else: *self as u16
+    pub comptime fn swap_bytes() -> i16: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> i16: *self
 
 impl i32:
     pub fn rotate_left(n: isize) -> i32: (*self as u32).rotate_left(n) as i32
     pub fn rotate_right(n: isize) -> i32: (*self as u32).rotate_right(n) as i32
+    pub comptime fn abs() -> u32: if *self < 0: (0 as u32) -% (*self as u32) else: *self as u32
+    pub comptime fn swap_bytes() -> i32: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> i32: *self
 
 impl i64:
     pub fn rotate_left(n: isize) -> i64: (*self as u64).rotate_left(n) as i64
     pub fn rotate_right(n: isize) -> i64: (*self as u64).rotate_right(n) as i64
+    pub comptime fn abs() -> u64: if *self < 0: (0 as u64) -% (*self as u64) else: *self as u64
+    pub comptime fn swap_bytes() -> i64: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> i64: *self
 
 impl i128:
     pub fn rotate_left(n: isize) -> i128: (*self as u128).rotate_left(n) as i128
     pub fn rotate_right(n: isize) -> i128: (*self as u128).rotate_right(n) as i128
+    pub comptime fn abs() -> u128: if *self < 0: (0 as u128) -% (*self as u128) else: *self as u128
+    pub comptime fn swap_bytes() -> i128: (*self as u128).swap_bytes() as i128
+    pub comptime fn popcount() -> i32: (*self as u128).popcount()
+    pub comptime fn clz() -> i32: (*self as u128).clz()
+    pub comptime fn ctz() -> i32: (*self as u128).ctz()
+    pub comptime fn bitreverse() -> i128: (*self as u128).bitreverse() as i128
 
 impl isize:
     pub fn rotate_left(n: isize) -> isize: (*self as usize).rotate_left(n) as isize
     pub fn rotate_right(n: isize) -> isize: (*self as usize).rotate_right(n) as isize
+    pub comptime fn abs() -> usize: if *self < 0: (0 as usize) -% (*self as usize) else: *self as usize
+    pub comptime fn swap_bytes() -> isize: *self
+    pub comptime fn popcount() -> i32: 0
+    pub comptime fn clz() -> i32: 0
+    pub comptime fn ctz() -> i32: 0
+    pub comptime fn bitreverse() -> isize: *self
 
 // Core trait impls for primitive types
 
@@ -612,17 +821,16 @@ pub trait IndexPlace[I, V]:
 
 // ── Adapters over any Iter[T] (§13.3, #1746) ──────────────────────────────
 // The §13.3 operations, written once over the trait: `it.zip(other)`,
-// `it.map(f)`, … on a value of any type implementing Iter[T] is Sema's
-// call of the free fn of that name here, the receiver first
-// (check_user_iter_method). The compiler's built-in iterator types keep
-// their intrinsic lowering; these are the one definition for every other
-// implementor, std's Pulled[T] included.
+// §9.5 / §11.4 / §13.3 (#3747): ordinary iterator stages as a constrained
+// trait extension on `Iter[T]`. Every concrete type implementing `Iter[T]`
+// receives these methods with static dispatch (`Self` = concrete iterator type)
+// and zero boxing.
 
 /// `a.zip(b)`: pairs until the shorter ends.
 pub type Zipped[A, B, L, R] { l: L, r: R }
 
 impl[A, B, L: Iter[A], R: Iter[B]] Iter[(A, B)] for Zipped[A, B, L, R]:
-    mut fn next() -> Option[(A, B)]:
+    comptime mut fn next() -> Option[(A, B)]:
         match l.next():
             None => None
             Some(x) =>
@@ -630,38 +838,32 @@ impl[A, B, L: Iter[A], R: Iter[B]] Iter[(A, B)] for Zipped[A, B, L, R]:
                     None => None
                     Some(y) => (x, y)
 
-pub fn iter_zip[A, B, L: Iter[A], R: Iter[B]](l: L, r: R) -> Zipped[A, B, L, R]: Zipped { l, r }
-
 /// `it.map(f)`: each element through `f`.
 pub type Mapped[T, U, I] { inner: I, f: fn(T) -> U }
 
 impl[T, U, I: Iter[T]] Iter[U] for Mapped[T, U, I]:
-    mut fn next() -> Option[U]:
+    comptime mut fn next() -> Option[U]:
         match self.inner.next():
             None => None
             Some(x) => Some((self.f)(x))
-
-pub fn iter_map[T, U, I: Iter[T]](iter: I, f: fn(T) -> U) -> Mapped[T, U, I]: Mapped { inner: iter, f }
 
 /// `it.filter(p)`: the elements for which `p` holds.
 pub type Filtered[T, I] { inner: I, pred: fn(&T) -> bool }
 
 impl[T, I: Iter[T]] Iter[T] for Filtered[T, I]:
-    mut fn next() -> Option[T]:
+    comptime mut fn next() -> Option[T]:
         loop:
             match self.inner.next():
                 None => return None
                 Some(x) =>
-                    if (self.pred)(&x):
+                    if (self.pred)(x):
                         return Some(x)
-
-pub fn iter_filter[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> Filtered[T, I]: Filtered { inner: iter, pred }
 
 /// `it.filter_map(f)`: the `Some`s of `f`.
 pub type FilterMapped[T, U, I] { inner: I, f: fn(T) -> Option[U] }
 
 impl[T, U, I: Iter[T]] Iter[U] for FilterMapped[T, U, I]:
-    mut fn next() -> Option[U]:
+    comptime mut fn next() -> Option[U]:
         loop:
             match self.inner.next():
                 None => return None
@@ -670,105 +872,48 @@ impl[T, U, I: Iter[T]] Iter[U] for FilterMapped[T, U, I]:
                         None => {}
                         Some(y) => return Some(y)
 
-pub fn iter_filter_map[T, U, I: Iter[T]](iter: I, f: fn(T) -> Option[U]) -> FilterMapped[T, U, I]: FilterMapped { inner: iter, f }
-
 /// `it.take(n)`: the first `n` elements.
 pub type Taken[T, I] { inner: I, left: i64 }
 
 impl[T, I: Iter[T]] Iter[T] for Taken[T, I]:
-    mut fn next() -> Option[T]:
+    comptime mut fn next() -> Option[T]:
         if self.left <= 0:
             return None
         self.left -= 1
         self.inner.next()
 
-pub fn iter_take[T, I: Iter[T]](iter: I, n: i64) -> Taken[T, I]: Taken { inner: iter, left: n }
-
 /// `it.skip(n)`: everything after the first `n`.
 pub type Skipped[T, I] { inner: I, pending: i64 }
 
 impl[T, I: Iter[T]] Iter[T] for Skipped[T, I]:
-    mut fn next() -> Option[T]:
+    comptime mut fn next() -> Option[T]:
         while self.pending > 0:
             self.pending -= 1
             if self.inner.next().is_none():
                 return None
         self.inner.next()
 
-pub fn iter_skip[T, I: Iter[T]](iter: I, n: i64) -> Skipped[T, I]: Skipped { inner: iter, pending: n }
-
 /// `it.take_while(p)`: elements while `p` holds.
 pub type TakenWhile[T, I] { inner: I, pred: fn(&T) -> bool, done: bool }
 
 impl[T, I: Iter[T]] Iter[T] for TakenWhile[T, I]:
-    mut fn next() -> Option[T]:
+    comptime mut fn next() -> Option[T]:
         if self.done:
             return None
         match self.inner.next():
             None => None
             Some(x) =>
-                if (self.pred)(&x):
+                if (self.pred)(x):
                     Some(x)
                 else:
                     self.done = true
                     None
 
-pub fn iter_take_while[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> TakenWhile[T, I]: TakenWhile { inner: iter, pred, done: false }
-
 /// `it.skip_while(p)`: elements from the first for which `p` fails.
 pub type SkippedWhile[T, I] { inner: I, pred: fn(&T) -> bool, dropping: bool }
 
 impl[T, I: Iter[T]] Iter[T] for SkippedWhile[T, I]:
-    mut fn next() -> Option[T]:
-        if not self.dropping:
-            return self.inner.next()
-        loop:
-            match self.inner.next():
-                None => return None
-                Some(x) =>
-                    if not (self.pred)(&x):
-                        self.dropping = false
-                        return Some(x)
-
-pub fn iter_skip_while[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> SkippedWhile[T, I]: SkippedWhile { inner: iter, pred, dropping: true }
-
-// The predicate adapters over an iterator of views (`ListIter` yields
-// `&T`): the predicate reads the view itself, as element access hands it,
-// never a view of the view. The compiler dispatches `filter`, `take_while`,
-// `skip_while`, `any`, `all`, `none`, `find` and `position` over `Iter[&T]`
-// here (check_user_iter_method).
-pub type FilteredViews[T, I] { inner: I, pred: fn(&T) -> bool }
-
-impl[T, I: Iter[&T]] Iter[&T] for FilteredViews[T, I]:
-    mut fn next() -> Option[&T]:
-        loop:
-            match self.inner.next():
-                None => return None
-                Some(x) =>
-                    if (self.pred)(x):
-                        return x
-
-pub fn iter_filter_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> FilteredViews[T, I]: FilteredViews { inner: iter, pred }
-
-pub type TakenWhileViews[T, I] { inner: I, pred: fn(&T) -> bool, done: bool }
-
-impl[T, I: Iter[&T]] Iter[&T] for TakenWhileViews[T, I]:
-    mut fn next() -> Option[&T]:
-        if self.done:
-            return None
-        match self.inner.next():
-            None => None
-            Some(x) =>
-                if (self.pred)(x): return Some(x)
-                self.done = true
-                None
-
-pub fn iter_take_while_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> TakenWhileViews[T, I]: TakenWhileViews { inner: iter, pred, done: false }
-
-pub type SkippedWhileViews[T, I] { inner: I, pred: fn(&T) -> bool, dropping: bool }
-
-impl[T, I: Iter[&T]] Iter[&T] for SkippedWhileViews[T, I]:
-    mut fn next() -> Option[&T]:
+    comptime mut fn next() -> Option[T]:
         if not self.dropping:
             return self.inner.next()
         loop:
@@ -777,59 +922,13 @@ impl[T, I: Iter[&T]] Iter[&T] for SkippedWhileViews[T, I]:
                 Some(x) =>
                     if not (self.pred)(x):
                         self.dropping = false
-                        return x
-
-pub fn iter_skip_while_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> SkippedWhileViews[T, I]: SkippedWhileViews { inner: iter, pred, dropping: true }
-
-pub fn iter_any_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> bool:
-    var i = iter
-    while true:
-        match i.next():
-            None => return false
-            Some(x) =>
-                if pred(x):
-                    return true
-    false
-
-pub fn iter_all_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> bool:
-    var i = iter
-    while true:
-        match i.next():
-            None => return true
-            Some(x) =>
-                if not pred(x):
-                    return false
-    true
-
-pub fn iter_none_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> bool: not iter_any_views(iter, pred)
-
-pub fn iter_find_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> Option[&T]:
-    var i = iter
-    while true:
-        match i.next():
-            None => return None
-            Some(x) =>
-                if pred(x):
-                    return x
-    None
-
-pub fn iter_position_views[T, I: Iter[&T]](iter: I, pred: fn(&T) -> bool) -> Option[i64]:
-    var i = iter
-    var at: i64 = 0
-    while true:
-        match i.next():
-            None => return None
-            Some(x) =>
-                if pred(x):
-                    return at
-                at = at + 1
-    None
+                        return Some(x)
 
 /// `it.enumerate()`: `(index, element)` pairs.
 pub type Enumerated[T, I] { inner: I, index: i64 }
 
 impl[T, I: Iter[T]] Iter[(i64, T)] for Enumerated[T, I]:
-    mut fn next() -> Option[(i64, T)]:
+    comptime mut fn next() -> Option[(i64, T)]:
         match inner.next():
             None => None
             Some(x) =>
@@ -837,20 +936,38 @@ impl[T, I: Iter[T]] Iter[(i64, T)] for Enumerated[T, I]:
                 index += 1
                 Some((i, x))
 
-pub fn iter_enumerate[T, I: Iter[T]](iter: I) -> Enumerated[T, I]: Enumerated { inner: iter, index: 0 }
-
 /// `a.chain(b)`: all of `a`, then all of `b`.
 pub type Chained[T, L, R] { l: L, r: R, first_done: bool }
 
 impl[T, L: Iter[T], R: Iter[T]] Iter[T] for Chained[T, L, R]:
-    mut fn next() -> Option[T]:
+    comptime mut fn next() -> Option[T]:
         if not self.first_done:
             match self.l.next():
                 Some(x) => return Some(x)
                 None => self.first_done = true
         self.r.next()
 
-pub fn iter_chain[T, L: Iter[T], R: Iter[T]](l: L, r: R) -> Chained[T, L, R]: Chained { l, r, first_done: false }
+// Internal to §13.5 iterator and generator element adaptation. Unnameable by
+// user code; instantiated only by Sema after proving From -> To (§3.8 / §3.8b).
+type __AdaptedIter[From, To, Inner] { inner: Inner }
+
+impl[From, To, Inner: Iter[From]] Iter[To] for __AdaptedIter[From, To, Inner]:
+    mut fn next() -> Option[To]:
+        match self.inner.next():
+            None => None
+            Some(x) =>
+                let adapted: To = x
+                Some(adapted)
+
+type __AdaptedGen[From, To, Inner] { inner: Inner }
+
+impl[From, To, Inner: Gen[From]] Gen[To] for __AdaptedGen[From, To, Inner]:
+    move fn each(body: fn(To) -> bool):
+        let { inner } = self
+        inner.each(x => {
+            let adapted: To = x
+            body(adapted)
+        })
 
 /// `it.step_by(n)`: every n-th element, starting with the first.
 pub type Stepped[T, I] { inner: I, step: i64, started: bool }
@@ -867,11 +984,8 @@ impl[T, I: Iter[T]] Iter[T] for Stepped[T, I]:
             skipped += 1
         self.inner.next()
 
-pub fn iter_step_by[T, I: Iter[T]](iter: I, n: i64) -> Stepped[T, I]: Stepped { inner: iter, step: n, started: false }
-
-// `it.flat_map(f)` lives in std.collections (FlatMapped, FlatMappedInto):
-// it holds the iterator being drained in a List, which the core prelude
-// that loads this module does not have.
+// `it.flat_map(f)` and `it.flatten()` live in std.collections (`FlatMapped`,
+// `Flattened`) alongside the rest of the §13.3 adapter extensions.
 
 /// `l.zip_with(r, f)`: `f` over the pairs, as long as both have elements.
 pub type ZippedWith[A, B, V, L, R] { l: L, r: R, f: fn(A, B) -> V }
@@ -885,77 +999,151 @@ impl[A, B, V, L: Iter[A], R: Iter[B]] Iter[V] for ZippedWith[A, B, V, L, R]:
                     None => None
                     Some(b) => Some((self.f)(a, b))
 
-pub fn iter_zip_with[A, B, V, L: Iter[A], R: Iter[B]](l: L, r: R, f: fn(A, B) -> V) -> ZippedWith[A, B, V, L, R]: ZippedWith { l, r, f }
+extend[T] Iter[T]:
+    pub comptime move fn zip[B, R: Iter[B]](r: R) -> Zipped[T, B, Self, R]: Zipped { l: self, r }
 
-/// `it.fold(init, f)`.
-pub fn iter_fold[T, U, I: Iter[T]](iter: I, init: U, f: fn(U, T) -> U) -> U:
-    var i = iter
-    var acc = init
-    while true:
-        match i.next():
-            None => break
-            Some(x) => acc = f(acc, x)
-    acc
+    pub comptime move fn map[U](f: fn(T) -> U) -> Mapped[T, U, Self]: Mapped { inner: self, f }
 
-/// `it.count()`.
-pub fn iter_count[T, I: Iter[T]](iter: I) -> i64:
-    var i = iter
-    var n: i64 = 0
-    while i.next().is_some():
-        n += 1
-    n
+    pub comptime move fn filter(pred: fn(&T) -> bool) -> Filtered[T, Self]: Filtered { inner: self, pred }
 
-/// `it.for_each(f)`.
-pub fn iter_for_each[T, I: Iter[T]](iter: I, f: fn(T) -> Unit):
-    var i = iter
-    while true:
-        match i.next():
-            None => break
-            Some(x) => f(x)
+    pub comptime move fn filter_map[U](f: fn(T) -> Option[U]) -> FilterMapped[T, U, Self]: FilterMapped { inner: self, f }
 
-/// `it.any(p)` / `it.all(p)` / `it.none(p)`.
-pub fn iter_any[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> bool:
-    var i = iter
-    while true:
-        match i.next():
-            None => return false
-            Some(x) =>
-                if pred(&x):
-                    return true
-    false
+    pub comptime move fn take(n: i64) -> Taken[T, Self]: Taken { inner: self, left: n }
 
-pub fn iter_all[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> bool:
-    var i = iter
-    while true:
-        match i.next():
-            None => return true
-            Some(x) =>
-                if not pred(&x):
-                    return false
-    true
+    pub comptime move fn skip(n: i64) -> Skipped[T, Self]: Skipped { inner: self, pending: n }
 
-pub fn iter_none[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> bool: not iter_any(iter, pred)
+    pub comptime move fn take_while(pred: fn(&T) -> bool) -> TakenWhile[T, Self]: TakenWhile { inner: self, pred, done: false }
 
-/// `it.find(p)`: the first element for which `p` holds.
-pub fn iter_find[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> Option[T]:
-    var i = iter
-    while true:
-        match i.next():
-            None => return None
-            Some(x) =>
-                if pred(&x):
-                    return Some(x)
-    None
+    pub comptime move fn skip_while(pred: fn(&T) -> bool) -> SkippedWhile[T, Self]: SkippedWhile { inner: self, pred, dropping: true }
 
-/// `it.position(p)`: the index of the first element for which `p` holds.
-pub fn iter_position[T, I: Iter[T]](iter: I, pred: fn(&T) -> bool) -> Option[i64]:
-    var i = iter
-    var n: i64 = 0
-    while true:
-        match i.next():
-            None => return None
-            Some(x) =>
-                if pred(&x):
-                    return Some(n)
-                n += 1
-    None
+    pub comptime move fn enumerate() -> Enumerated[T, Self]: Enumerated { inner: self, index: 0 }
+
+    pub comptime move fn chain[R: Iter[T]](r: R) -> Chained[T, Self, R]: Chained { l: self, r, first_done: false }
+
+    pub comptime move fn step_by(n: i64) -> Stepped[T, Self]: Stepped { inner: self, step: n, started: false }
+
+    pub comptime move fn zip_with[B, V, R: Iter[B]](r: R, f: fn(T, B) -> V) -> ZippedWith[T, B, V, Self, R]: ZippedWith { l: self, r, f }
+
+    /// `it.fold(init, f)`.
+    pub comptime move fn fold[U](init: U, f: fn(U, T) -> U) -> U:
+        var i = self
+        var acc = init
+        while true:
+            match i.next():
+                None => break
+                Some(x) => acc = f(acc, x)
+        acc
+
+    /// `it.count()`.
+    pub comptime move fn count() -> i64:
+        var i = self
+        var n: i64 = 0
+        while i.next().is_some():
+            n += 1
+        n
+
+    /// `it.for_each(f)`.
+    pub comptime move fn for_each(f: fn(T) -> Unit):
+        var i = self
+        while true:
+            match i.next():
+                None => break
+                Some(x) => f(x)
+
+    /// `it.any(p)` / `it.all(p)` / `it.none(p)`.
+    pub comptime move fn any(pred: fn(&T) -> bool) -> bool:
+        var i = self
+        while true:
+            match i.next():
+                None => return false
+                Some(x) =>
+                    if pred(x):
+                        return true
+        false
+
+    pub comptime move fn all(pred: fn(&T) -> bool) -> bool:
+        var i = self
+        while true:
+            match i.next():
+                None => return true
+                Some(x) =>
+                    if not pred(x):
+                        return false
+        true
+
+    pub comptime move fn none(pred: fn(&T) -> bool) -> bool: not self.any(pred)
+
+    /// `it.find(p)`: the first element for which `p` holds.
+    pub comptime move fn find(pred: fn(&T) -> bool) -> Option[T]:
+        var i = self
+        while true:
+            match i.next():
+                None => return None
+                Some(x) =>
+                    if pred(x):
+                        return Some(x)
+        None
+
+    /// `it.position(p)`: the index of the first element for which `p` holds.
+    pub comptime move fn position(pred: fn(&T) -> bool) -> Option[i64]:
+        var i = self
+        var n: i64 = 0
+        while true:
+            match i.next():
+                None => return None
+                Some(x) =>
+                    if pred(x):
+                        return Some(n)
+                    n += 1
+        None
+
+    /// `it.collect[C]()` / `let c: C = it.collect()` (§13.2b, D274).
+    pub comptime move fn collect[C: FromIter[Materialized[T]]]() -> C:
+        C.from_iter(self)
+
+// ── Pipeline stages over any Gen[T] (§13.3, §13.4, #3813) ────────────────
+
+/// `g |> map(f)`: each element of `g` passed through `f`.
+pub type MapStage[G, T, U] { g: G, f: fn(T) -> U }
+
+impl[G: Gen[T], T, U] Gen[U] for MapStage[G, T, U]:
+    move fn each(body: fn(U) -> bool):
+        let { g, f } = self
+        g.each(x => body(f(x)))
+
+/// `g |> filter(p)`: the elements of `g` for which `p` holds.
+pub type FilterStage[G, T] { g: G, pred: fn(&T) -> bool }
+
+impl[G: Gen[T], T] Gen[T] for FilterStage[G, T]:
+    move fn each(body: fn(T) -> bool):
+        let { g, pred } = self
+        g.each(x => if pred(&x): body(x) else: true)
+
+/// `g |> take(n)`: the first `n` elements of `g`; the generator stops at the
+/// yield of the n-th.
+pub type TakeStage[G, T] { g: G, n: i64 }
+
+impl[G: Gen[T], T] Gen[T] for TakeStage[G, T]:
+    move fn each(body: fn(T) -> bool):
+        let { g, n } = self
+        take_each(g, n, body)
+
+fn take_each[T](g: impl Gen[T], n: i64, body: fn(T) -> bool):
+    if n <= 0:
+        return
+    var left = n
+    g.each(x => {
+        left -= 1
+        body(x) and left > 0
+    })
+
+extend[T] Gen[T]:
+    pub move fn map[U](f: fn(T) -> U) -> MapStage[Self, T, U]: MapStage { g: self, f }
+
+    pub move fn filter(pred: fn(&T) -> bool) -> FilterStage[Self, T]: FilterStage { g: self, pred }
+
+    pub move fn take(n: i64) -> TakeStage[Self, T]: TakeStage { g: self, n }
+
+    /// `g.collect[C]()` / `let c: C = g.collect()` (§13.2b, §13.4, #3813).
+    pub move fn collect[C: FromIter[Materialized[T]]]() -> C:
+        C.from_gen(self)

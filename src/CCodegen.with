@@ -4,17 +4,20 @@
 // LLVM MIR codegen currently accepts directly. When MIR contains unsupported
 // constructs, emission fails with a clear error.
 
+use compiler.foundation.Ids.NodeId
+use compiler.foundation.Ids.Symbol
 use Mir
 use Ast
 use Span
 use compiler.foundation.Ids.FileId
+use compiler.foundation.Ids.TypeId
 use InternPool
 use Sema
 use render
 use compiler.EmbeddedStdlib
 use Overflow
 use ConstLiteral
-use CImport
+use compiler.LibcSymbols
 use std.collections.HashMap
 use std.string.StringBuilder
 use MathBuiltins
@@ -49,7 +52,7 @@ impl COut:
         with_fmt_buf_finish(buf)
 
 fn cc_intern_resolve(intern: &InternPool, sym: i32):
-    with_str_clone_ref(intern.resolve_symbol(sym))
+    with_str_clone_ref(intern.resolve_symbol(sym as Symbol))
 
 
 fn cc_lbrace:
@@ -80,6 +83,8 @@ enum CcBuiltin: i32:
 
     LIST_REMOVE
     LIST_MAKE_UNIQUE
+    LIST_CAN_STEAL
+    LIST_STEAL
     MAP_MAKE_UNIQUE
     MAP_NEW
     MAP_INSERT
@@ -107,7 +112,6 @@ enum CcBuiltin: i32:
     CLZ
     CTZ
     BITREVERSE
-    ABS
     FMT_BUF_NEW
     FMT_BUF_WRITE_STR
     FMT_BUF_WRITE_FMT
@@ -154,6 +158,8 @@ fn cc_builtin_uses_list_receiver(kind: CcBuiltin) -> bool:
     if kind == CcBuiltin.LIST_LEN: return true
     if kind == CcBuiltin.LIST_REMOVE: return true
     if kind == CcBuiltin.LIST_MAKE_UNIQUE: return true
+    if kind == CcBuiltin.LIST_CAN_STEAL: return true
+    if kind == CcBuiltin.LIST_STEAL: return true
     if kind == CcBuiltin.MAP_MAKE_UNIQUE: return true
     if kind == CcBuiltin.LIST_EXTEND: return true
     if kind == CcBuiltin.LIST_TAKE_FRONT: return true
@@ -257,6 +263,7 @@ type CCodegen ephemeral {
     fn_decl_by_sym: HashMap[i32, i32],
     fn_decls_indexed: bool,
     sig_base_index: HashMap[str, List[i32]],
+    sig_owner_method_index: HashMap[str, List[i32]],
     sig_base_indexed: isize,
     body_base_index: HashMap[str, List[i32]],
     body_base_indexed: isize,
@@ -305,7 +312,7 @@ type CCodegen ephemeral {
     // stays deterministic.
     fat_thunk_syms: List[i32],
     fat_thunk_tids: List[i32],
-    fat_thunk_keys: HashMap[i64, i32, Minted],
+    fat_thunk_keys: HashMap[i64, isize, Minted],
     // Set by resolve_call_named_callee when the callee resolved to an
     // observing `_ref` str-builtin runtime fn (unqualified_builtin_method_name):
     // emit_term then passes each str-ish operand as the `&str` view the
@@ -335,7 +342,7 @@ type CCodegen ephemeral {
     closure_nodes: List[i32],
     closure_in_loop: List[i32],
     closure_env_kinds: List[i32],
-    closure_index_by_sym: HashMap[i32, i32, Minted],
+    closure_index_by_sym: HashMap[i32, isize, Minted],
     // #983: the per-type drop and copy glue (ensure_glue), prototypes and
     // definitions in creation order, and the bodies of the types' Drop impls.
     glue_done: HashMap[str, i32],
@@ -360,7 +367,7 @@ const CC_CLOSURE_ENV_CELL: i32 = 3      // `move`, an owned heap cell {drop_fn, 
 
 impl CCodegen:
     fn intern_intern(s: &str) -> i32:
-        intern.intern(s)
+        intern.intern(s) as i32
 
 fn c_emit_module(mir_mod: MirModule, ast: &AstPool, intern: &InternPool, sema: Sema, source_path: &str, source_text: &str, overflow_mode: i32, emit_all: bool) -> CEmitResult:
     var cg = CCodegen {
@@ -382,6 +389,7 @@ fn c_emit_module(mir_mod: MirModule, ast: &AstPool, intern: &InternPool, sema: S
         fn_decl_by_sym: [:],
         fn_decls_indexed: false,
         sig_base_index: [:],
+        sig_owner_method_index: [:],
         sig_base_indexed: 0,
         body_base_index: [:],
         body_base_indexed: 0,
@@ -444,6 +452,10 @@ fn c_emit_module(mir_mod: MirModule, ast: &AstPool, intern: &InternPool, sema: S
     for i in 0..cg.mir_mod.body_fn_syms.len():
         let sym: i32 = cg.mir_mod.body_fn_syms[i]
         cg.body_fn_map.insert(sym, 1)
+        let name = cc_intern_resolve(cg.intern, sym)
+        if name.len() > 0 and not cg.body_fn_name_map.contains(name):
+            cg.body_fn_name_map.insert(name, sym)
+    cg.ensure_sig_base_index()
     let src = cg.emit_module()
     if cg.had_error != 0:
         return CEmitResult { ok: 0, source: "", err_msg: move cg.err_msg }
@@ -523,64 +535,20 @@ fn cc_escape_c_string(text: &str):
         // Octal escapes for non-ASCII bytes: no hex continuation ambiguity.
         // (`b` is the u8 byte; the old byte_at returned bytes > 127 as a
         // negative i32 and needed a +256 fixup here.)
+        let oct = "01234567"
         let ub = b as i32
         let d2 = ub / 64
         let d1 = (ub % 64) / 8
         let d0 = ub % 8
-        out.push_byte(92 as u8)
-        out.push_byte((48 + d2) as u8)
-        out.push_byte((48 + d1) as u8)
-        out.push_byte((48 + d0) as u8)
+        out.push_str("\\")
+        out.push_str(oct.slice(d2, d2 + 1))
+        out.push_str(oct.slice(d1, d1 + 1))
+        out.push_str(oct.slice(d0, d0 + 1))
     out.to_str()
 
-fn cc_hex_digit_value(ch: i32) -> i32:
-    if ch >= 48 and ch <= 57:
-        return ch - 48
-    if ch >= 97 and ch <= 102:
-        return ch - 87
-    if ch >= 65 and ch <= 70:
-        return ch - 55
-    -1
+fn cc_decode_with_string_escapes(text: &str): ast_decode_string_escapes(text)
 
-fn cc_decode_with_string_escapes(text: &str):
-    let out = StringBuilder.with_capacity(text.len())
-    var i = 0
-    while i < text.len():
-        let ch = text[i]
-        if ch == 92 and i + 1 < text.len():
-            i = i + 1
-            let esc = text[i]
-            if esc == 120 and i + 2 < text.len():
-                let hi = cc_hex_digit_value(text[(i + 1)])
-                let lo = cc_hex_digit_value(text[(i + 2)])
-                if hi >= 0 and lo >= 0:
-                    out.push_byte((hi * 16 + lo) as u8)
-                    i = i + 2
-                else:
-                    out.push_str(text.slice(i, (i + 1)))
-            else if esc == 110:
-                out.push_byte(10 as u8)
-            else if esc == 116:
-                out.push_byte(9 as u8)
-            else if esc == 114:
-                out.push_byte(13 as u8)
-            else if esc == 48:
-                out.push_byte(0 as u8)
-            else if esc == 92:
-                out.push_byte(92 as u8)
-            else if esc == 34:
-                out.push_byte(34 as u8)
-            else:
-                out.push_str(text.slice(i, (i + 1)))
-        else:
-            out.push_str(text.slice(i, (i + 1)))
-        i = i + 1
-    out.to_str()
-
-fn cc_string_literal_payload(raw: &str) -> str:
-    if raw.len() >= 5 and raw[0] == 1 and raw[1] == 114 and raw[2] == 97 and raw[3] == 119 and raw[4] == 1:
-        return raw.slice(5, raw.len())
-    cc_decode_with_string_escapes(raw)
+fn cc_string_literal_payload(raw: &str) -> str: ast_decode_string_payload(raw)
 
 fn cc_hash_name_component(value: i64) -> str:
     if value < 0:
@@ -648,9 +616,9 @@ fn cc_string_token_payload(text: &str) -> str:
             if end_q >= content_start and text[end_q] == 34:
                 return text.slice(content_start, end_q)
     if cc_is_quoted_string_token_text(text, 0):
-        return cc_decode_with_string_escapes(text.slice(1, text.len() as i64 - 1))
+        return cc_decode_with_string_escapes(text.slice(1, text.len() - 1))
     if text.len() >= 3 and text[0] == 102 and cc_is_quoted_string_token_text(text, 1):
-        return cc_decode_with_string_escapes(text.slice(2, text.len() as i64 - 1))
+        return cc_decode_with_string_escapes(text.slice(2, text.len() - 1))
     ""
 
 fn cc_is_string_token_text(text: &str) -> bool:
@@ -669,7 +637,7 @@ fn cc_is_c_string_token_text(text: &str) -> bool:
 
 fn cc_c_string_token_payload(text: &str) -> str:
     if cc_is_c_string_token_text(text):
-        return cc_decode_with_string_escapes(text.slice(2, text.len() as i64 - 1))
+        return cc_decode_with_string_escapes(text.slice(2, text.len() - 1))
     ""
 
 impl CCodegen:
@@ -677,30 +645,30 @@ impl CCodegen:
         string_literal_node_payload_from_source(node, source_text)
 
     fn string_literal_node_payload_from_source(node: i32, src_text: &str) -> str:
-        let start = ast.get_start(node)
-        let end = ast.get_end(node)
+        let start = ast.get_start(node as NodeId)
+        let end = ast.get_end(node as NodeId)
         if start >= 0 and end > start and end <= src_text.len():
             let text = src_text.slice(start, end)
             if cc_is_string_token_text(text):
                 return cc_string_token_payload(text)
-        cc_string_literal_payload(cc_intern_resolve(intern, ast.get_data0(node)))
+        cc_string_literal_payload(cc_intern_resolve(intern, ast.get_data0(node as NodeId)))
 
     fn c_string_literal_node_payload_from_source(node: i32, src_text: &str) -> str:
         var expr = node
         while expr != 0:
-            let k = ast.kind(expr)
+            let k = ast.kind(expr as NodeId)
             if k != NodeKind.NK_COMPTIME and k != NodeKind.NK_GROUPED:
                 break
-            expr = ast.get_data0(expr)
-        if expr == 0 or ast.kind(expr) != NodeKind.NK_C_STRING_LIT:
+            expr = ast.get_data0(expr as NodeId)
+        if expr == 0 or ast.kind(expr as NodeId) != NodeKind.NK_C_STRING_LIT:
             return ""
-        let start = ast.get_start(expr)
-        let end = ast.get_end(expr)
+        let start = ast.get_start(expr as NodeId)
+        let end = ast.get_end(expr as NodeId)
         if start >= 0 and end > start and end <= src_text.len():
             let text = src_text.slice(start, end)
             if cc_is_c_string_token_text(text):
                 return cc_c_string_token_payload(text)
-        cc_string_literal_payload(cc_intern_resolve(intern, ast.get_data0(expr)))
+        cc_string_literal_payload(cc_intern_resolve(intern, ast.get_data0(expr as NodeId)))
 
 fn cc_cstr_literal_data_name(text: &str):
     f"__with_cstr_{cc_hash_name_component(with_str_hash(text) as i64)}_{text.len()}"
@@ -751,26 +719,13 @@ fn cc_sanitize_ident(raw: &str) -> str:
     out
 
 fn cc_str_ends_with(text: &str, suffix: &str) -> bool:
-    if suffix.len() == 0:
-        return true
-    if text.len() < suffix.len():
-        return false
-    let start = text.len() - suffix.len()
-    if text.slice(start, text.len()) == suffix:
-        return true
-    false
+    text.ends_with(suffix)
 
 fn cc_str_starts_with(text: &str, prefix: &str) -> bool:
-    if prefix.len() == 0:
-        return true
-    if text.len() < prefix.len():
-        return false
-    if text.slice(0, prefix.len()) == prefix:
-        return true
-    false
+    text.starts_with(prefix)
 
-fn cc_str_find_last_char(text: &str, ch: i32) -> i32:
-    var i = text.len() as i32 - 1
+fn cc_str_find_last_char(text: &str, ch: i32) -> isize:
+    var i = text.len() - 1
     while i >= 0:
         if text[i] == ch:
             return i
@@ -790,15 +745,7 @@ fn cc_str_contains_dot(text: &str) -> bool:
     false
 
 fn cc_str_contains(text: &str, needle: &str) -> bool:
-    if needle.len() == 0:
-        return true
-    if text.len() < needle.len():
-        return false
-    let end = text.len() - needle.len()
-    for i in 0..(end + 1):
-        if text.slice(i, (i + needle.len())) == needle:
-            return true
-    false
+    text.contains(needle)
 
 fn cc_rval_looks_address(text: &str) -> bool:
     if text.len() >= 2 and text[0] == 40 and text[1] == 38:
@@ -1062,15 +1009,7 @@ impl CCodegen:
     fn decl_source_text(decl: NodeId) -> str:
         source_text_for_path(decl_source_path(decl))
 
-fn cc_path_with_slashes(path: &str):
-    let out = StringBuilder.with_capacity(path.len())
-    for i in 0..path.len():
-        let ch = path[i]
-        if ch == 92:
-            out.push_byte(47 as u8)
-        else:
-            out.push_byte(ch as u8)
-    out.to_str()
+fn cc_path_with_slashes(path: &str): path.replace("\\", "/")
 
 fn cc_path_find(text: &str, needle: &str) -> isize:
     if needle.len() == 0 or text.len() < needle.len():
@@ -1138,8 +1077,10 @@ impl CCodegen:
             return true
         false
 
-    fn fn_callconv_name(meta: i32) -> str:
+    fn fn_callconv_name(meta: isize) -> str:
         if meta < 0:
+            return ""
+        if ast.fn_meta_tp_count(meta) != 0:
             return ""
         let cc_sym = ast.fn_meta_tp_start(meta)
         if cc_sym == 0:
@@ -1157,7 +1098,7 @@ impl CCodegen:
         let cc_name = fn_callconv_name(meta)
         if cc_name.len() <= 9:
             return ""
-        if cc_name.slice(0, 9) != "c_export:":
+        if not cc_name.starts_with("c_export:"):
             return ""
         cc_name.slice(9, cc_name.len())
 
@@ -1261,29 +1202,36 @@ impl CCodegen:
     mut fn lookup_body_sym_by_name(name: &str) -> i32:
         if name.len() == 0:
             return 0
-        let cached = body_fn_name_map.get(name)
-        if cached.is_some():
-            return cached.unwrap()
-        var out: i32 = 0
-        for i in 0..mir_mod.body_fn_syms.len():
-            let sym = mir_mod.body_fn_syms[i]
-            if cc_intern_resolve(intern, sym) == name:
-                out = sym
-                break
-        body_fn_name_map.insert(with_str_clone_ref(name), out)
-        out
+        body_fn_name_map.get(name) ?? 0
+
+    mut fn ensure_sig_base_index():
+        while sig_base_indexed < sema.sig_names.len():
+            let si = sig_base_indexed as i32
+            let sym_text = cc_intern_resolve(intern, sema.sig_names[si])
+            let key = cc_base_name(sym_text)
+            var bucket: List[i32] = sig_base_index.remove(key) ?? []
+            bucket.push(si)
+            sig_base_index.insert(key.to_owned(), bucket)
+            let owner = cc_owner_prefix(sym_text)
+            if owner.len() > 0:
+                let om_key = cc_base_name(owner) ++ "." ++ key
+                var om_bucket: List[i32] = sig_owner_method_index.remove(om_key) ?? []
+                om_bucket.push(si)
+                sig_owner_method_index.insert(om_key, om_bucket)
+            sig_base_indexed += 1
 
     // The signature indexes whose name's last segment is `base`, in
     // signature order (the scans keep the first of equal scores).
     mut fn sig_candidates(base: &str) -> List[i32]:
-        while sig_base_indexed < sema.sig_names.len():
-            let si = sig_base_indexed as i32
-            let key = cc_base_name(cc_intern_resolve(intern, sema.sig_names[si]))
-            var bucket: List[i32] = sig_base_index.remove(key) ?? []
-            bucket.push(si)
-            sig_base_index.insert(key.to_owned(), bucket)
-            sig_base_indexed += 1
+        ensure_sig_base_index()
         sig_base_index.get(base).cloned() ?? []
+
+    // The signature indexes whose owner's last segment is `cc_base_name(owner_text)`
+    // and whose method's last segment is `method_base`, in signature order.
+    mut fn sig_owner_method_candidates(owner_text: &str, method_base: &str) -> List[i32]:
+        ensure_sig_base_index()
+        let om_key = cc_base_name(owner_text) ++ "." ++ method_base
+        sig_owner_method_index.get(om_key).cloned() ?? []
 
     // The body symbols whose name's last segment is `base`, in body order.
     mut fn body_candidates(base: &str) -> List[i32]:
@@ -1340,7 +1288,7 @@ impl CCodegen:
     fn is_void_tid(tid: i32) -> bool:
         if tid == 0:
             return true
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == 0:
             return false
         let kind = sema.get_type_kind(resolved)
@@ -1348,17 +1296,47 @@ impl CCodegen:
             return true
         false
 
+    fn tid_has_colliding_nominal(tid: i32) -> bool:
+        if tid <= 0:
+            return false
+        let resolved = sema.resolve_alias(tid as TypeId)
+        let tk = sema.get_type_kind(resolved)
+        if tk == TypeKind.TY_STRUCT or tk == TypeKind.TY_ENUM:
+            let name_sym = sema.get_type_d0(resolved)
+            return name_sym != 0 and sema.method_owner_symbol_for_type(resolved as i32) != name_sym
+        if tk == TypeKind.TY_GENERIC_INST:
+            let base_sym = sema.get_type_d0(resolved)
+            if base_sym != 0 and sema.method_owner_symbol_for_type(resolved as i32) != base_sym:
+                return true
+            let argc = sema.get_generic_inst_arg_count(resolved as i32)
+            for ai in 0..argc:
+                if tid_has_colliding_nominal(sema.get_generic_inst_arg(resolved as i32, ai)):
+                    return true
+            return false
+        if tk == TypeKind.TY_PTR or tk == TypeKind.TY_REF or tk == TypeKind.TY_ARRAY or tk == TypeKind.TY_SLICE:
+            return tid_has_colliding_nominal(sema.get_type_d0(resolved))
+        if tk == TypeKind.TY_TUPLE:
+            let start = sema.get_type_d0(resolved)
+            let count = sema.get_type_d1(resolved)
+            for ti in 0..count:
+                if tid_has_colliding_nominal(sema.type_extra[(start + ti)]):
+                    return true
+        false
+
     mut fn struct_c_name(tid: i32) -> str:
         if check_interrupted():
             return "with_interrupted"
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) == TypeKind.TY_SLICE:
             let elem_tid = sema.resolve_alias(sema.get_type_d0(resolved) as TypeId)
             return f"with_slice_{elem_tid as i32}"
         if sema.get_type_kind(resolved) == TypeKind.TY_TUPLE:
             return f"with_tuple_{resolved as i32}"
         if sema.get_type_kind(resolved) == TypeKind.TY_GENERIC_INST:
-            return cc_sanitize_ident(sema.type_name(resolved as i32))
+            let gname = cc_sanitize_ident(sema.type_name(resolved as i32))
+            if tid_has_colliding_nominal(resolved as i32):
+                return f"{gname}__t{resolved as i32}"
+            return gname
         let name_sym = sema.get_type_d0(resolved)
         let raw = cc_intern_resolve(intern, name_sym)
         if raw.len() == 0:
@@ -1366,6 +1344,10 @@ impl CCodegen:
         let out = cc_sanitize_ident(raw)
         if check_interrupted():
             return "with_interrupted"
+        // #751: declarations sharing a bare name across modules or tiers get
+        // distinct C record names keyed by their canonical TypeId.
+        if name_sym != 0 and sema.method_owner_symbol_for_type(resolved as i32) != name_sym:
+            return f"{out}__t{resolved as i32}"
         // A With record std.libc models under a libc name (`rlimit`) is a
         // With type: the included C headers declare their own `struct
         // rlimit`, so the With one is spelled apart from it, as With
@@ -1385,18 +1367,13 @@ impl CCodegen:
         false
 
     fn type_is_distinct(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_STRUCT:
             return false
-        let name_sym = sema.get_type_d0(resolved)
-        if name_sym == 0:
-            return false
-        if sema.distinct_type_names.contains(name_sym):
-            return true
-        false
+        sema.type_is_distinct(resolved as i32)
 
     fn type_is_c_void(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == 0:
             return false
         if sema.get_type_kind(resolved) != TypeKind.TY_STRUCT:
@@ -1627,7 +1604,7 @@ impl CCodegen:
     fn debug_form_available(tid: i32) -> bool:
         var resolved = sema.resolve_alias(tid as TypeId) as i32
         while sema.get_type_kind(resolved as TypeId) == TypeKind.TY_REF:
-            resolved = sema.resolve_alias(sema.get_type_d0(resolved as TypeId)) as i32
+            resolved = sema.resolve_alias((sema.get_type_d0(resolved as TypeId)) as TypeId) as i32
         sema.debug_fmt_is_inline(sema.get_type_kind(resolved as TypeId)) or sema.debug_fmt_index.contains(resolved)
 
     // An integer's decimal text at its own width and signedness, as the LLVM
@@ -1668,12 +1645,12 @@ impl CCodegen:
     // names are incompatible in C whatever their members. The LLVM backend
     // has no such problem — every pair is {ptr, ptr}.
     fn fn_type_c_name(tid: i32) -> str:
-        "with_fn_" ++ type_c_key(sema.resolve_alias(tid) as i32)
+        "with_fn_" ++ type_c_key(sema.resolve_alias(tid as TypeId) as i32)
 
     // A structural key for a type, as a C identifier fragment: nominal types
     // keep their id, every structural type is spelled out.
     fn type_c_key(tid: i32) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == 0:
             return "0"
         let tk = sema.get_type_kind(resolved)
@@ -1717,7 +1694,7 @@ impl CCodegen:
     // gen_fn_to_fat_ptr_thunk). TY_EXTERN_FN stays a bare C function pointer —
     // it is a foreign ABI surface, not a With fn value.
     fn fn_tid_is_fat(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) == TypeKind.TY_FN: true else: false
 
     fn fat_thunk_name(fn_sym: i32, canon_tid: i32) -> str:
@@ -1727,10 +1704,10 @@ impl CCodegen:
     // C thunk (emitted between prototypes and bodies) and return the pair
     // compound literal.
     mut fn fat_fn_literal(fn_sym: i32, fn_tid: i32) -> str:
-        let canon = sema.resolve_alias(fn_tid) as i32
+        let canon = sema.resolve_alias(fn_tid as TypeId) as i32
         let key = (fn_sym as i64) * 4294967296 + (canon as i64)
         if not fat_thunk_keys.contains(key):
-            fat_thunk_keys.insert(key, fat_thunk_syms.len() as i32)
+            fat_thunk_keys.insert(key, fat_thunk_syms.len())
             fat_thunk_syms.push(fn_sym)
             fat_thunk_tids.push(canon)
         "((" ++ fn_type_c_name(canon) ++ ")" ++ cc_lbrace() ++ " " ++ fat_thunk_name(fn_sym, canon) ++ ", 0 " ++ cc_rbrace() ++ ")"
@@ -1824,16 +1801,16 @@ impl CCodegen:
 
     fn named_struct_tid(type_name: &str) -> i32:
         let sym = intern_intern(type_name)
-        if not sema.named_types.contains(sym):
+        let tid = sema.lookup_named_type_ambient(sym)
+        if tid == 0:
             return 0
-        let tid = sema.named_types.get(sym).unwrap()
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_STRUCT:
             return 0
         resolved as i32
 
     fn struct_field_tid(struct_tid: i32, field_sym: i32) -> i32:
-        let resolved = sema.resolve_alias(struct_tid)
+        let resolved = sema.resolve_alias(struct_tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_STRUCT:
             return 0
         let start = sema.get_type_d1(resolved)
@@ -1845,7 +1822,7 @@ impl CCodegen:
         0
 
     fn tuple_field_index(tuple_tid: i32, field_id: i32) -> i32:
-        let resolved = sema.resolve_alias(tuple_tid)
+        let resolved = sema.resolve_alias(tuple_tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_TUPLE:
             return -1
         let count = sema.get_type_d1(resolved)
@@ -1865,7 +1842,7 @@ impl CCodegen:
         -1
 
     fn tuple_field_tid(tuple_tid: i32, field_idx: i32) -> i32:
-        let resolved = sema.resolve_alias(tuple_tid)
+        let resolved = sema.resolve_alias(tuple_tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_TUPLE:
             return 0
         let count = sema.get_type_d1(resolved)
@@ -2112,17 +2089,17 @@ impl CCodegen:
     mut fn type_match(expected: i32, actual: i32) -> bool:
         if expected == 0 or actual == 0:
             return true
-        if sema.types_compatible_frozen(expected, actual):
+        if sema.types_compatible_frozen(expected as TypeId, actual as TypeId):
             return true
-        if sema.types_compatible_frozen(actual, expected):
+        if sema.types_compatible_frozen(actual as TypeId, expected as TypeId):
             return true
         false
 
     mut fn strict_type_match(expected: i32, actual: i32) -> bool:
         if expected == 0 or actual == 0:
             return true
-        let e = sema.resolve_alias(expected)
-        let a = sema.resolve_alias(actual)
+        let e = sema.resolve_alias(expected as TypeId)
+        let a = sema.resolve_alias(actual as TypeId)
         let ek = sema.get_type_kind(e)
         let ak = sema.get_type_kind(a)
         if ek == TypeKind.TY_STRUCT and ak == TypeKind.TY_STRUCT:
@@ -2134,7 +2111,7 @@ impl CCodegen:
         type_match(e, a)
 
     fn is_scalar_like_tid(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let tk = sema.get_type_kind(resolved)
         if tk == TypeKind.TY_INT or tk == TypeKind.TY_BOOL or tk == TypeKind.TY_FLOAT or tk == TypeKind.TY_ENUM:
             return true
@@ -2170,7 +2147,7 @@ impl CCodegen:
             return "with_vec"
         if tid == CC_PSEUDO_TID_FMT_BUF:
             return "uint8_t*"
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == CC_PSEUDO_TID_LIST:
             return "with_vec"
         if resolved == CC_PSEUDO_TID_FMT_BUF:
@@ -2230,7 +2207,7 @@ impl CCodegen:
             return "with_str"
         if tk == TypeKind.TY_PTR or tk == TypeKind.TY_REF:
             let inner_tid = sema.get_type_d0(resolved)
-            let inner_resolved = sema.resolve_alias(inner_tid)
+            let inner_resolved = sema.resolve_alias(inner_tid as TypeId)
             let inner_kind = sema.get_type_kind(inner_resolved)
             if inner_kind == TypeKind.TY_ARRAY:
                 let array_pointer = c_decl(inner_tid, "(*)")
@@ -2266,8 +2243,7 @@ impl CCodegen:
             return base ++ "*"
         if tk == TypeKind.TY_GENERIC_INST:
             // Generic instances: List[T] → with_vec, HashMap[K,V] → void* (opaque handle)
-            let base_sym = sema.get_type_d0(resolved)
-            let base_name = cc_intern_resolve(intern, base_sym)
+            let base_name = generic_inst_base_name(resolved as i32)
             if base_name == "List":
                 return "with_vec"
             if base_name == "HashMap":
@@ -2300,7 +2276,7 @@ impl CCodegen:
         "int64_t"
 
     fn checked_int_helper_suffix(tid: i32) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_INT:
             return ""
         let bits = sema.get_type_d0(resolved)
@@ -2338,7 +2314,7 @@ impl CCodegen:
     // migrates back to With wrapping operators (#955).
     mut fn wrapping_int_bin_op_text(op: i32, lhs: &str, rhs: &str, result_tid: i32) -> str:
         let tok = binop_token(op)
-        let resolved = sema.resolve_alias(result_tid)
+        let resolved = sema.resolve_alias(result_tid as TypeId)
         let bits = sema.get_type_d0(resolved)
         let c_ty = c_type(result_tid, 0)
         let u_ty = if bits == 128: "unsigned __int128" else if bits == 64: "uint64_t" else: "uint32_t"
@@ -2353,7 +2329,7 @@ impl CCodegen:
         "__with_checked_neg_" ++ suffix ++ "((" ++ c_ty ++ ")(" ++ inner ++ "))"
 
     mut fn c_decl(tid: i32, name: &str) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved != 0 and sema.get_type_kind(resolved) == TypeKind.TY_ARRAY:
             let elem_tid = sema.get_type_d0(resolved)
             let size = sema.get_type_d1(resolved)
@@ -2362,7 +2338,7 @@ impl CCodegen:
             let kind = sema.get_type_kind(resolved)
             if kind == TypeKind.TY_PTR or kind == TypeKind.TY_REF:
                 let inner_tid = sema.get_type_d0(resolved)
-                let inner = sema.resolve_alias(inner_tid)
+                let inner = sema.resolve_alias(inner_tid as TypeId)
                 if sema.get_type_kind(inner) == TypeKind.TY_ARRAY:
                     let decl = c_decl(inner_tid, "(*" ++ name ++ ")")
                     if c_view_is_const(resolved):
@@ -2371,7 +2347,7 @@ impl CCodegen:
         c_type(tid, 0) ++ " " ++ name
 
     fn type_is_pointer_to_array(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let kind = sema.get_type_kind(resolved)
         if kind != TypeKind.TY_PTR and kind != TypeKind.TY_REF:
             return false
@@ -2386,7 +2362,7 @@ impl CCodegen:
     fn returns_array(ret_tid: i32) -> bool:
         if ret_tid <= 0 or ret_tid == CC_PSEUDO_TID_LIST or ret_tid == CC_PSEUDO_TID_FMT_BUF:
             return false
-        sema.get_type_kind(sema.resolve_alias(ret_tid)) == TypeKind.TY_ARRAY
+        sema.get_type_kind(sema.resolve_alias(ret_tid as TypeId)) == TypeKind.TY_ARRAY
 
     // #1817: the ONE rule every fn shape reads. A function whose With type
     // returns an array returns void in C and takes the destination as the
@@ -2413,12 +2389,8 @@ impl CCodegen:
         c_type(ret_tid, 1) ++ " " ++ declarator
 
     fn list_element_tid(tid: i32) -> i32:
-        let resolved = sema.resolve_alias(tid)
-        if sema.get_type_kind(resolved) != TypeKind.TY_GENERIC_INST:
-            return 0
-        let base_sym = sema.get_generic_inst_base(resolved as i32)
-        let base_name = cc_intern_resolve(intern, base_sym)
-        if base_name != "List":
+        let resolved = sema.resolve_alias(tid as TypeId)
+        if sema.std_generic_of(resolved as i32) != StdGeneric.List:
             return 0
         if sema.get_generic_inst_arg_count(resolved as i32) <= 0:
             return 0
@@ -2426,9 +2398,7 @@ impl CCodegen:
 
     fn list_synthetic_field_tid(list_tid: i32, field_sym: i32) -> i32:
         let resolved = sema.resolve_alias(list_tid as TypeId) as i32
-        if sema.get_type_kind(resolved as TypeId) != TypeKind.TY_GENERIC_INST:
-            return 0
-        if generic_inst_base_name(resolved) != "List":
+        if sema.std_generic_of(resolved) != StdGeneric.List:
             return 0
         let field_name = cc_intern_resolve(intern, field_sym)
         if field_name == "len" or field_name == "cap" or field_name == "start":
@@ -2461,13 +2431,23 @@ impl CCodegen:
             "sizeof(" ++ c_type(elem_tid, 0) ++ ")"
 
     fn generic_inst_base_name(tid: i32) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_GENERIC_INST:
             return ""
+        let tpl = sema.generic_inst_template_tid(resolved as i32)
+        if tpl != 0:
+            let tpl_r = sema.resolve_alias(tpl as TypeId) as i32
+            if sema.type_decl_nodes_by_tid.contains(tpl_r) and not sema.type_tid_std_tier(tpl_r):
+                return ""
         let base_sym = sema.get_generic_inst_base(resolved as i32)
         cc_intern_resolve(intern, base_sym)
 
     fn generic_inst_needs_struct_def(tid: i32) -> bool:
+        let tpl = sema.generic_inst_template_tid(tid)
+        if tpl != 0:
+            let tpl_r = sema.resolve_alias(tpl as TypeId) as i32
+            if sema.type_decl_nodes_by_tid.contains(tpl_r) and not sema.type_tid_std_tier(tpl_r):
+                return false
         let base_name = generic_inst_base_name(tid)
         if base_name == "ListSlot":
             return true
@@ -2491,13 +2471,13 @@ impl CCodegen:
     // itself (List, HashMap, HashSet, SlotMap, the synthetic structs above)
     // and payload enums have their own representations (#1562).
     fn generic_inst_is_declared_struct(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_GENERIC_INST or std_box_pointee_tid(resolved as i32) != 0:
             return false
         if generic_inst_needs_struct_def(resolved as i32) or type_is_payload_enum(resolved as i32):
             return false
-        let base_name = generic_inst_base_name(resolved as i32)
-        if base_name == "List" or base_name == "HashMap" or base_name == "HashSet" or base_name == "SlotMap":
+        let sg = sema.std_generic_of(resolved as i32)
+        if sg == StdGeneric.List or sg == StdGeneric.HashMap or sg == StdGeneric.HashSet or sg == StdGeneric.SlotMap:
             return false
         let base_tid = sema.generic_inst_template_tid(resolved as i32)
         base_tid != 0 and sema.get_type_kind(sema.resolve_alias(base_tid as TypeId)) == TypeKind.TY_STRUCT
@@ -2506,14 +2486,14 @@ impl CCodegen:
     // place dereferences; Box.new casts its `*mut T` to the Box) and the
     // LLVM backend (sema_type_to_llvm): its T, or 0 for any other type.
     fn std_box_pointee_tid(tid: i32) -> i32:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.type_is_std_box_inst(resolved as i32) == false:
             return 0
         sema.get_generic_inst_arg(resolved as i32, 0)
 
     // The instantiated type of a declared generic struct's field, or 0.
     fn generic_struct_field_tid(tid: i32, field_sym: i32) -> i32:
-        let resolved = sema.resolve_alias(tid) as i32
+        let resolved = sema.resolve_alias(tid as TypeId) as i32
         for fi in 0..sema.type_reflection_field_count(resolved):
             if sema.type_reflection_field_name(resolved, fi) == field_sym:
                 return sema.type_reflection_field_type_frozen(resolved, fi)
@@ -2543,7 +2523,7 @@ impl CCodegen:
         if generic_inst_is_declared_struct(tid): generic_struct_field_tid(tid, field_sym) else: list_synthetic_field_tid(tid, field_sym)
 
     fn hashmap_value_tid(tid: i32) -> i32:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_GENERIC_INST:
             return 0
         if generic_inst_base_name(resolved as i32) != "HashMap":
@@ -2553,7 +2533,7 @@ impl CCodegen:
         sema.get_generic_inst_arg(resolved as i32, 1)
 
     fn hashmap_key_tid(tid: i32) -> i32:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_GENERIC_INST:
             return 0
         let base = generic_inst_base_name(resolved as i32)
@@ -2677,11 +2657,11 @@ impl CCodegen:
         if local_id <= body_param_count(body):
             local_effective_cache.insert(cache_key, declared)
             return declared
-        let declared_resolved = sema.resolve_alias(declared)
+        let declared_resolved = sema.resolve_alias(declared as TypeId)
         let declared_kind = sema.get_type_kind(declared_resolved)
         let call_ret = local_direct_call_return_tid(body, local_id)
         if call_ret != 0 and is_void_tid(call_ret) == false:
-            let call_ret_resolved = sema.resolve_alias(call_ret)
+            let call_ret_resolved = sema.resolve_alias(call_ret as TypeId)
             let call_ret_kind = sema.get_type_kind(call_ret_resolved)
             if type_is_payload_enum(call_ret):
                 local_effective_cache.insert(cache_key, call_ret)
@@ -2727,7 +2707,7 @@ impl CCodegen:
         if local_id <= param_count:
             return declared
         if is_void_tid(declared) == false:
-            let resolved = sema.resolve_alias(declared)
+            let resolved = sema.resolve_alias(declared as TypeId)
             let kind = sema.get_type_kind(resolved)
             if resolved == 0 or kind != TypeKind.TY_ERR:
                 return declared
@@ -2821,6 +2801,13 @@ impl CCodegen:
                     return 0
         local_copied_payload_cache.insert(cache_key, out)
         out
+
+    fn place_is_direct_downcast(body: &MirBody, place_id: i32) -> bool:
+        if place_id < 0 or place_id >= body.place_locals.len():
+            return false
+        if body.place_proj_counts[place_id] <= 0:
+            return false
+        body.proj_kinds[body.place_proj_starts[place_id]] == ProjKind.PK_DOWNCAST
 
     fn place_has_downcast(body: &MirBody, place_id: i32) -> bool:
         if place_id < 0 or place_id >= body.place_locals.len():
@@ -2945,7 +2932,7 @@ impl CCodegen:
                 if ok != OperandKind.OK_COPY and ok != OperandKind.OK_MOVE:
                     continue
                 let src_place = body.operand_d0[src_operand]
-                if not place_has_downcast(body, src_place):
+                if not place_is_direct_downcast(body, src_place):
                     continue
                 let src_local = place_local_id(body, src_place)
                 if src_local < 0 or local_declared_non_option_payload_enum(body, src_local):
@@ -3279,7 +3266,7 @@ impl CCodegen:
         let tid = body.const_types[const_id]
         if tid == 0:
             return "0"
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let tk = sema.get_type_kind(resolved)
         let cty = c_type(tid, 0)
         if tk == TypeKind.TY_FLOAT:
@@ -3305,7 +3292,7 @@ impl CCodegen:
     mut fn exact_int_expr_text(node: i32, tid: i32) -> str:
         if tid == 0:
             return ""
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let tk = sema.get_type_kind(resolved)
         let cty = c_type(tid, 0)
         if tk == TypeKind.TY_FLOAT:
@@ -3346,27 +3333,27 @@ impl CCodegen:
     mut fn try_eval_const_int_cc(node: i32, depth: i32) -> Option[i64]:
         if node == 0 or depth > 32:
             return None
-        let kind = ast.kind(node)
+        let kind = ast.kind(node as NodeId)
         if kind == NodeKind.NK_INT_LIT:
             let fast = ast.int_literal_fast_i64(node as NodeId)
             if fast.ok == 0:
                 return None
             return fast.value
         if kind == NodeKind.NK_COMPTIME or kind == NodeKind.NK_GROUPED:
-            return try_eval_const_int_cc(ast.get_data0(node), depth + 1)
+            return try_eval_const_int_cc(ast.get_data0(node as NodeId), depth + 1)
         if kind == NodeKind.NK_CAST:
             let dst_ty: i32 = sema.typed_expr_types.get(node) ?? 0
             if dst_ty > 0:
-                let resolved = sema.resolve_alias(dst_ty)
+                let resolved = sema.resolve_alias(dst_ty as TypeId)
                 let tk = sema.get_type_kind(resolved)
                 if tk != TypeKind.TY_INT and tk != TypeKind.TY_BOOL:
                     return None
-            return try_eval_const_int_cc(ast.get_data0(node), depth + 1)
+            return try_eval_const_int_cc(ast.get_data0(node as NodeId), depth + 1)
         if kind == NodeKind.NK_BOOL_LIT:
-            return ast.get_data0(node) as i64
+            return ast.get_data0(node as NodeId) as i64
         if kind == NodeKind.NK_UNARY:
-            let op = ast.get_data0(node)
-            let inner = try_eval_const_int_cc(ast.get_data1(node), depth + 1)
+            let op = ast.get_data0(node as NodeId)
+            let inner = try_eval_const_int_cc(ast.get_data1(node as NodeId), depth + 1)
             let inner_val = match inner:
                 Some(v) => v
                 None => return None
@@ -3381,11 +3368,11 @@ impl CCodegen:
                 return (inner_val == 0) as i64
             return None
         if kind == NodeKind.NK_BINARY:
-            let op = ast.get_data0(node)
-            let lv = match try_eval_const_int_cc(ast.get_data1(node), depth + 1):
+            let op = ast.get_data0(node as NodeId)
+            let lv = match try_eval_const_int_cc(ast.get_data1(node as NodeId), depth + 1):
                 Some(v) => v
                 None => return None
-            let rv = match try_eval_const_int_cc(ast.get_data2(node), depth + 1):
+            let rv = match try_eval_const_int_cc(ast.get_data2(node as NodeId), depth + 1):
                 Some(v) => v
                 None => return None
             if op == BinaryOp.OP_ADD or op == BinaryOp.OP_ADD_WRAP or op == BinaryOp.OP_ADD_SAT or op == BinaryOp.OP_SUB or op == BinaryOp.OP_SUB_WRAP or op == BinaryOp.OP_SUB_SAT or op == BinaryOp.OP_MUL or op == BinaryOp.OP_MUL_WRAP or op == BinaryOp.OP_MUL_SAT:
@@ -3436,7 +3423,7 @@ impl CCodegen:
     mut fn const_int_expr_text(node: i32, tid: i32) -> str:
         if tid == 0:
             return ""
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let tk = sema.get_type_kind(resolved)
         if tk != TypeKind.TY_INT and tk != TypeKind.TY_BOOL:
             return ""
@@ -3472,11 +3459,11 @@ impl CCodegen:
                 continue
             var expr = ast.get_data1(decl)
             while expr != 0:
-                let k = ast.kind(expr)
+                let k = ast.kind(expr as NodeId)
                 if k != NodeKind.NK_COMPTIME and k != NodeKind.NK_GROUPED:
                     break
-                expr = ast.get_data0(expr)
-            if expr != 0 and ast.kind(expr) == NodeKind.NK_C_STRING_LIT:
+                expr = ast.get_data0(expr as NodeId)
+            if expr != 0 and ast.kind(expr as NodeId) == NodeKind.NK_C_STRING_LIT:
                 let text = c_string_literal_node_payload_from_source(expr, decl_source_text(decl))
                 texts = cc_push_unique_str(texts, text)
         for bi in 0..mir_mod.bodies.len():
@@ -3515,14 +3502,14 @@ impl CCodegen:
     // needs C's `f` suffix, or the C compiler parses it as a double and rounds twice.
     fn float_literal_c_text(text: &str, tid: i32) -> str:
         let value = float_literal_value_text(text)
-        if tid != 0 and sema.resolve_alias(tid) == sema.ty_f32:
+        if tid != 0 and sema.resolve_alias(tid as TypeId) == sema.ty_f32:
             return value ++ "f"
         value
 
     // Zeroed storage for a global: its value until a startup initializer
     // stores one, or its value when it has no initializer.
     mut fn global_zero_text(tid: i32) -> str:
-        if sema.get_type_kind(sema.resolve_alias(tid)) == TypeKind.TY_ARRAY:
+        if sema.get_type_kind(sema.resolve_alias(tid as TypeId)) == TypeKind.TY_ARRAY:
             return cc_lbrace() ++ "0" ++ cc_rbrace()
         zero_value_text(tid)
 
@@ -3532,25 +3519,25 @@ impl CCodegen:
     mut fn global_init_text(node: i32, tid: i32, src_text: &str) -> str:
         var expr = node
         while expr != 0:
-            match ast.kind(expr):
-                NodeKind.NK_COMPTIME | NodeKind.NK_GROUPED => expr = ast.get_data0(expr)
+            match ast.kind(expr as NodeId):
+                NodeKind.NK_COMPTIME | NodeKind.NK_GROUPED => expr = ast.get_data0(expr as NodeId)
                 _ => break
         if expr == 0:
             return global_zero_text(tid)
-        match ast.kind(expr):
+        match ast.kind(expr as NodeId):
             NodeKind.NK_INT_LIT => exact_int_expr_text(expr, tid)
             NodeKind.NK_UNARY =>
                 let exact = exact_int_expr_text(expr, tid)
                 if exact.len() > 0: exact else: const_int_expr_text(expr, tid)
             NodeKind.NK_BINARY => const_int_expr_text(expr, tid)
-            NodeKind.NK_BOOL_LIT => if ast.get_data0(expr) != 0: "true" else: "false"
+            NodeKind.NK_BOOL_LIT => if ast.get_data0(expr as NodeId) != 0: "true" else: "false"
             NodeKind.NK_FLOAT_LIT =>
-                let str_idx = ast.get_data0(expr)
+                let str_idx = ast.get_data0(expr as NodeId)
                 if str_idx < 0 or str_idx >= ast.state.strings.len(): return ""
                 float_literal_c_text(ast.get_string(str_idx), tid)
             NodeKind.NK_STRING_LIT =>
                 let text = string_literal_node_payload_from_source(expr, src_text)
-                let resolved = sema.resolve_alias(tid)
+                let resolved = sema.resolve_alias(tid as TypeId)
                 let tk = sema.get_type_kind(resolved)
                 if tk == TypeKind.TY_PTR or tk == TypeKind.TY_REF:
                     let inner_tid = sema.resolve_alias(sema.get_type_d0(resolved) as TypeId)
@@ -3568,8 +3555,8 @@ impl CCodegen:
             NodeKind.NK_CAST =>
                 // The operand's type is recorded on the expression inside
                 // its grouping (`((XS.len() as u64) as i32)`).
-                var inner = ast.get_data0(expr)
-                while inner != 0 and (ast.kind(inner) == NodeKind.NK_GROUPED or ast.kind(inner) == NodeKind.NK_COMPTIME): inner = ast.get_data0(inner)
+                var inner = ast.get_data0(expr as NodeId)
+                while inner != 0 and (ast.kind(inner as NodeId) == NodeKind.NK_GROUPED or ast.kind(inner as NodeId) == NodeKind.NK_COMPTIME): inner = ast.get_data0(inner as NodeId)
                 let inner_tid: i32 = sema.typed_expr_types.get(inner) ?? 0
                 if inner_tid <= 0: return ""
                 let inner_text = global_init_text(inner, inner_tid, src_text)
@@ -3592,12 +3579,12 @@ impl CCodegen:
     // instead, pcre2's 1543-record `_pcre2_ucd_records_8` table became a
     // function of 1543 temporaries that clang -O1 spent 155 s in SROA on.
     mut fn global_array_init_text(node: i32, tid: i32, src_text: &str) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_ARRAY:
             return ""
         let elem_tid = sema.get_type_d0(resolved)
-        let extra_start = ast.get_data0(node)
-        let count = ast.get_data1(node)
+        let extra_start = ast.get_data0(node as NodeId)
+        let count = ast.get_data1(node as NodeId)
         if count != sema.get_type_d1(resolved):
             return ""
         var out = cc_lbrace()
@@ -3613,15 +3600,15 @@ impl CCodegen:
     // text lives with the type's declaration, not this global's: that
     // literal runs at startup instead.
     mut fn global_struct_init_text(node: i32, tid: i32, src_text: &str) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if sema.get_type_kind(resolved) != TypeKind.TY_STRUCT:
             return ""
         let start = sema.get_type_d1(resolved)
         let count = sema.get_type_d2(resolved)
-        if count == 1 and sema.distinct_type_names.contains(sema.get_type_d0(resolved)):
+        if count == 1 and sema.type_is_distinct(resolved as i32):
             return ""
-        let lit_start = ast.get_data1(node)
-        let lit_count = ast.get_data2(node)
+        let lit_start = ast.get_data1(node as NodeId)
+        let lit_count = ast.get_data2(node as NodeId)
         var out = cc_lbrace()
         for fi in 0..count:
             let field_sym: i32 = sema.type_extra[(start + fi * 3)]
@@ -3725,7 +3712,7 @@ impl CCodegen:
             return operand_tid(body, d1)
         if rk == RvalueKind.RK_SLICE:
             let base_tid = place_tid(body, d0)
-            let resolved = sema.resolve_alias(base_tid)
+            let resolved = sema.resolve_alias(base_tid as TypeId)
             let tk = sema.get_type_kind(resolved)
             if tk == TypeKind.TY_ARRAY:
                 return sema.find_exact_type(TypeKind.TY_SLICE, sema.get_type_d0(resolved), 0, 0) as i32
@@ -3733,6 +3720,10 @@ impl CCodegen:
                 return resolved as i32
             if tk == TypeKind.TY_STR:
                 return sema.find_exact_type(TypeKind.TY_REF, sema.ty_str as i32, 0, 0) as i32
+            if c_type(resolved as i32, 0) == "with_vec":
+                let elem_tid = list_element_tid(resolved as i32)
+                if elem_tid != 0:
+                    return sema.find_exact_type(TypeKind.TY_SLICE, elem_tid, 0, 0) as i32
             return 0
         0
 
@@ -3762,14 +3753,14 @@ impl CCodegen:
     fn type_is_raw_pointer_tid(tid: i32) -> bool:
         if tid == 0:
             return false
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let kind = sema.get_type_kind(resolved)
         (kind == TypeKind.TY_PTR or kind == TypeKind.TY_REF) and not sema.type_layout_is_str_view(resolved as i32)
 
     // A str, a `&str` view, or a reference to one (`&&str`, an element view
     // of `[&str; N]`): the operands a comparison reads as text.
     fn tid_is_str_or_str_view(tid: i32) -> bool:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let kind = sema.get_type_kind(resolved)
         if kind == TypeKind.TY_STR:
             return true
@@ -3791,7 +3782,7 @@ impl CCodegen:
         "(with_str_cmp_ref(" ++ args ++ ") " ++ binop_token(op) ++ " 0)"
 
     mut fn raw_pointer_elem_size_expr(tid: i32) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let kind = sema.get_type_kind(resolved)
         if kind != TypeKind.TY_PTR and kind != TypeKind.TY_REF:
             return "1"
@@ -3857,7 +3848,7 @@ impl CCodegen:
                 return raw_ptr_bin
             if d0 == BinaryOp.OP_CONCAT:
                 return "with_str_concat_ref(" ++ str_value_text(body, d1) ++ ", " ++ str_value_text(body, d2) ++ ")"
-            let result_bin_tid = sema.resolve_alias(rvalue_tid(body, rval_id))
+            let result_bin_tid = sema.resolve_alias((rvalue_tid(body, rval_id)) as TypeId)
             let result_is_int_bin = sema.get_type_kind(result_bin_tid) == TypeKind.TY_INT
             let is_checked_arith_bin = d0 == BinaryOp.OP_ADD or d0 == BinaryOp.OP_SUB or d0 == BinaryOp.OP_MUL or d0 == BinaryOp.OP_DIV or d0 == BinaryOp.OP_MOD
             let is_saturating_arith_bin = d0 == BinaryOp.OP_ADD_SAT or d0 == BinaryOp.OP_SUB_SAT or d0 == BinaryOp.OP_MUL_SAT or (is_checked_arith_bin and overflow_mode == OVERFLOW_MODE_SATURATE())
@@ -3877,7 +3868,7 @@ impl CCodegen:
         if rk == RvalueKind.RK_UN_OP:
             let inner = operand_text(body, d1)
             if d0 == UnaryOp.UOP_NEGATE:
-                let inner_tid = sema.resolve_alias(operand_tid(body, d1))
+                let inner_tid = sema.resolve_alias((operand_tid(body, d1)) as TypeId)
                 if sema.get_type_kind(inner_tid) == TypeKind.TY_INT and overflow_mode != OVERFLOW_MODE_WRAP():
                     if overflow_mode == OVERFLOW_MODE_SATURATE():
                         fail("C backend does not support saturating integer negation yet")
@@ -3902,7 +3893,7 @@ impl CCodegen:
             let base = place_text(body, d0)
             let start = operand_text(body, d1)
             let end_ = operand_text(body, d2)
-            let base_tid = sema.resolve_alias(place_tid(body, d0))
+            let base_tid = sema.resolve_alias((place_tid(body, d0)) as TypeId)
             let base_tk = sema.get_type_kind(base_tid)
             let slice_tid = rvalue_tid(body, rval_id)
             let slice_c = c_type(slice_tid, 0)
@@ -3916,6 +3907,11 @@ impl CCodegen:
                 ptr_expr = "&((" ++ base ++ ")[(int64_t)(" ++ start ++ ")])"
             else if base_tk == TypeKind.TY_SLICE:
                 ptr_expr = "((" ++ base ++ ").ptr + (int64_t)(" ++ start ++ "))"
+            else if c_type(base_tid as i32, 0) == "with_vec":
+                let slice_resolved = sema.resolve_alias(slice_tid as TypeId)
+                let elem_tid = if sema.get_type_kind(slice_resolved) == TypeKind.TY_SLICE: sema.get_type_d0(slice_resolved) else: list_element_tid(base_tid as i32)
+                let elem_c = if elem_tid != 0: c_type(elem_tid, 0) else: "uint8_t"
+                ptr_expr = "((" ++ elem_c ++ "*)((" ++ base ++ ").ptr) + (int64_t)(" ++ start ++ "))"
             else:
                 fail("C backend slice rvalue requires array or slice base")
                 return "0"
@@ -3924,8 +3920,8 @@ impl CCodegen:
         if rk == RvalueKind.RK_CAST:
             let dst_c = c_type(d1, 0)
             let src = operand_text(body, d0)
-            let src_tid = sema.resolve_alias(operand_tid(body, d0))
-            let dst_tid = sema.resolve_alias(d1)
+            let src_tid = sema.resolve_alias((operand_tid(body, d0)) as TypeId)
+            let dst_tid = sema.resolve_alias(d1 as TypeId)
             let src_tk = sema.get_type_kind(src_tid)
             let dst_tk = sema.get_type_kind(dst_tid)
             // #1810: a `&str` view is `{ptr, len}` by value. A raw pointer to
@@ -3964,9 +3960,9 @@ impl CCodegen:
         if rk == RvalueKind.RK_LEN:
             let p = place_text(body, d0)
             let pt = place_tid(body, d0)
-            if pt == CC_PSEUDO_TID_LIST:
+            if pt == CC_PSEUDO_TID_LIST or c_type(pt, 0) == "with_vec":
                 return "with_vec_len(&(" ++ p ++ "))"
-            let resolved_pt = sema.resolve_alias(pt)
+            let resolved_pt = sema.resolve_alias(pt as TypeId)
             if sema.get_type_kind(resolved_pt) == TypeKind.TY_ARRAY:
                 return "((int64_t)(sizeof(" ++ p ++ ") / sizeof((" ++ p ++ ")[0])))"
             if sema.get_type_kind(resolved_pt) == TypeKind.TY_SLICE:
@@ -4001,7 +3997,7 @@ impl CCodegen:
             return ""
         let start = body.agg_field_starts[fields_id]
         let count = body.agg_field_counts[fields_id]
-        let dst_resolved = sema.resolve_alias(dst_tid)
+        let dst_resolved = sema.resolve_alias(dst_tid as TypeId)
         let dst_tk = sema.get_type_kind(dst_resolved)
         let dst_c = c_type(dst_tid, 0)
         let aggregate_kind = body.rval_d0[rval_id]
@@ -4019,7 +4015,7 @@ impl CCodegen:
                 if fn_tid_is_fat(payload_tid):
                     let payload_fn_sym = operand_ck_fn_sym(body, payload_op)
                     if payload_fn_sym != 0:
-                        payload_text = fat_fn_literal(payload_fn_sym, sema.resolve_alias(payload_tid) as i32)
+                        payload_text = fat_fn_literal(payload_fn_sym, sema.resolve_alias(payload_tid as TypeId) as i32)
                 return payload_enum_literal(dst_tid, variant_index, payload_text)
             else if count > 1:
                 // The variant's payload struct, field by field (#2017).
@@ -4036,7 +4032,7 @@ impl CCodegen:
                     if fn_tid_is_fat(field_tid):
                         let field_fn_sym = operand_ck_fn_sym(body, field_op)
                         if field_fn_sym != 0:
-                            field_text = fat_fn_literal(field_fn_sym, sema.resolve_alias(field_tid) as i32)
+                            field_text = fat_fn_literal(field_fn_sym, sema.resolve_alias(field_tid as TypeId) as i32)
                     fields_text = fields_text ++ "." ++ cc_payload_struct_field(pi) ++ " = " ++ field_text
                 return payload_enum_literal(dst_tid, variant_index, fields_text ++ cc_rbrace())
             var unit_variant = variant_index
@@ -4073,7 +4069,7 @@ impl CCodegen:
                 if agg_field_tid != 0 and fn_tid_is_fat(agg_field_tid):
                     let agg_fn_sym = operand_ck_fn_sym(body, field_op)
                     if agg_fn_sym != 0:
-                        field_text = fat_fn_literal(agg_fn_sym, sema.resolve_alias(agg_field_tid) as i32)
+                        field_text = fat_fn_literal(agg_fn_sym, sema.resolve_alias(agg_field_tid as TypeId) as i32)
                 out = out ++ field_text
         // D72 (§2.5.1): a constructed value of a struct with the hidden
         // liveness byte is live; its zero-filled storage is the reset
@@ -4110,7 +4106,7 @@ impl CCodegen:
     mut fn aggregate_nested_array_assignment(body: &MirBody, rval_id: i32, dst_tid: i32, dst_place: &str) -> str:
         if rval_id < 0 or rval_id >= body.rval_kinds.len() or body.rval_kinds[rval_id] != RvalueKind.RK_AGGREGATE:
             return ""
-        let elem_tid = sema.get_type_d0(sema.resolve_alias(dst_tid))
+        let elem_tid = sema.get_type_d0(sema.resolve_alias(dst_tid as TypeId))
         if sema.get_type_kind(sema.resolve_alias(elem_tid as TypeId)) != TypeKind.TY_ARRAY:
             return ""
         let fields_id = body.rval_d1[rval_id]
@@ -4132,7 +4128,7 @@ impl CCodegen:
         let fields_id = body.rval_d1[rval_id]
         if fields_id < 0 or fields_id >= body.agg_field_starts.len():
             return ""
-        let dst_resolved = sema.resolve_alias(dst_tid)
+        let dst_resolved = sema.resolve_alias(dst_tid as TypeId)
         if sema.get_type_kind(dst_resolved) != TypeKind.TY_STRUCT:
             return ""
         let start = body.agg_field_starts[fields_id]
@@ -4144,7 +4140,7 @@ impl CCodegen:
             else:
                 0
             let field_tid = if name_sym != 0: struct_field_tid(dst_resolved as i32, name_sym) else: 0
-            if field_tid != 0 and sema.get_type_kind(sema.resolve_alias(field_tid)) == TypeKind.TY_ARRAY:
+            if field_tid != 0 and sema.get_type_kind(sema.resolve_alias(field_tid as TypeId)) == TypeKind.TY_ARRAY:
                 has_array_field = true
         if not has_array_field:
             return ""
@@ -4165,11 +4161,11 @@ impl CCodegen:
                 return ""
             let operand_id = body.agg_field_operands[idx]
             let field_place = dst_place ++ "." ++ field_name
-            let field_tk = sema.get_type_kind(sema.resolve_alias(field_tid))
+            let field_tk = sema.get_type_kind(sema.resolve_alias(field_tid as TypeId))
             let value_text = operand_text(body, operand_id)
             if field_tk == TypeKind.TY_ARRAY:
                 let operand_tid = operand_tid(body, operand_id)
-                let operand_tk = if operand_tid != 0: sema.get_type_kind(sema.resolve_alias(operand_tid)) else: 0
+                let operand_tk = if operand_tid != 0: sema.get_type_kind(sema.resolve_alias(operand_tid as TypeId)) else: 0
                 if value_text == "0" or value_text == "0LL":
                     out = out ++ " memset(" ++ field_place ++ ", 0, sizeof(" ++ field_place ++ "));"
                 else if operand_tk == TypeKind.TY_ARRAY:
@@ -4187,10 +4183,10 @@ impl CCodegen:
     mut fn map_recv_text(body: &MirBody, args_id: i32) -> str:
         let recv_operand = call_arg_operand(body, args_id, 0)
         let recv = operand_text(body, recv_operand)
-        let recv_tid = sema.resolve_alias(operand_tid(body, recv_operand))
+        let recv_tid = sema.resolve_alias((operand_tid(body, recv_operand)) as TypeId)
         let recv_tk = sema.get_type_kind(recv_tid)
         if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-            let inner = sema.resolve_alias(sema.get_type_d0(recv_tid))
+            let inner = sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId)
             if inner != 0 and c_type(inner, 0) == "int64_t":
                 return "(*(" ++ recv ++ "))"
         recv
@@ -4198,30 +4194,30 @@ impl CCodegen:
     mut fn list_recv_ptr_text(body: &MirBody, args_id: i32) -> str:
         let recv_operand = call_arg_operand(body, args_id, 0)
         let recv = operand_text(body, recv_operand)
-        let recv_tid = sema.resolve_alias(operand_tid(body, recv_operand))
+        let recv_tid = sema.resolve_alias((operand_tid(body, recv_operand)) as TypeId)
         let recv_tk = sema.get_type_kind(recv_tid)
         if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-            let inner = sema.resolve_alias(sema.get_type_d0(recv_tid))
+            let inner = sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId)
             if inner != 0 and c_type(inner, 0) == "with_vec":
                 return "((with_vec*)(" ++ recv ++ "))"
         "&(" ++ recv ++ ")"
 
     // The collection a builtin's receiver names, through its reference.
     mut fn recv_value_tid(body: &MirBody, args_id: i32) -> i32:
-        let recv_tid = sema.resolve_alias(operand_tid(body, call_arg_operand(body, args_id, 0)))
+        let recv_tid = sema.resolve_alias((operand_tid(body, call_arg_operand(body, args_id, 0))) as TypeId)
         let recv_tk = sema.get_type_kind(recv_tid)
         if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-            return sema.resolve_alias(sema.get_type_d0(recv_tid)) as i32
+            return sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId) as i32
         recv_tid as i32
 
     // D115 Amendment 1: the `sizeof(elem)` a sized List helper takes, from
     // the receiver's element type (never from the header).
     mut fn list_recv_elem_sizeof_text(body: &MirBody, args_id: i32) -> str:
         let recv_operand = call_arg_operand(body, args_id, 0)
-        var recv_tid = sema.resolve_alias(operand_tid(body, recv_operand))
+        var recv_tid = sema.resolve_alias((operand_tid(body, recv_operand)) as TypeId)
         let recv_tk = sema.get_type_kind(recv_tid)
         if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-            recv_tid = sema.resolve_alias(sema.get_type_d0(recv_tid))
+            recv_tid = sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId)
         var elem_tid = list_element_tid(recv_tid as i32)
         if elem_tid == 0 or is_void_tid(elem_tid):
             elem_tid = list_local_element_tid(body, place_local_id(body, body.operand_d0[recv_operand]))
@@ -4236,10 +4232,10 @@ impl CCodegen:
         var list_tid: i32 = 0
         if in_place:
             let recv_operand = call_arg_operand(body, args_id, 0)
-            var recv_tid = sema.resolve_alias(operand_tid(body, recv_operand))
+            var recv_tid = sema.resolve_alias((operand_tid(body, recv_operand)) as TypeId)
             let recv_tk = sema.get_type_kind(recv_tid)
             if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-                recv_tid = sema.resolve_alias(sema.get_type_d0(recv_tid))
+                recv_tid = sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId)
             list_tid = recv_tid as i32
         else:
             list_tid = place_local_tid(body, dest_place)
@@ -4258,11 +4254,11 @@ impl CCodegen:
         for i in first..2:
             let op = call_arg_operand(body, args_id, i)
             let text = operand_text(body, op)
-            var tid = sema.resolve_alias(operand_tid(body, op))
+            var tid = sema.resolve_alias((operand_tid(body, op)) as TypeId)
             let tk = sema.get_type_kind(tid)
             var deref = ""
             if tk == TypeKind.TY_PTR or tk == TypeKind.TY_REF:
-                tid = sema.resolve_alias(sema.get_type_d0(tid))
+                tid = sema.resolve_alias(sema.get_type_d0(tid) as TypeId)
                 deref = "*"
             let src_kind = sema.get_type_kind(tid)
             var data = ""
@@ -4297,18 +4293,18 @@ impl CCodegen:
     mut fn atomic_recv_ptr_text(body: &MirBody, args_id: i32) -> str:
         let recv_operand = call_arg_operand(body, args_id, 0)
         let recv = operand_text(body, recv_operand)
-        let recv_tid = sema.resolve_alias(operand_tid(body, recv_operand))
+        let recv_tid = sema.resolve_alias((operand_tid(body, recv_operand)) as TypeId)
         let recv_tk = sema.get_type_kind(recv_tid)
-        if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-            return "(" ++ recv ++ ")"
-        "&(" ++ recv ++ ")"
+        let atomic_tid = if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF: sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId) else: recv_tid
+        let ptr_text = if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF: "(" ++ recv ++ ")" else: "&(" ++ recv ++ ")"
+        "((" ++ c_type(atomic_tid as i32, 0) ++ "*)" ++ ptr_text ++ ")"
 
     mut fn atomic_recv_value_tid(body: &MirBody, args_id: i32) -> i32:
         let recv_operand = call_arg_operand(body, args_id, 0)
-        var recv_tid = sema.resolve_alias(operand_tid(body, recv_operand))
+        var recv_tid = sema.resolve_alias((operand_tid(body, recv_operand)) as TypeId)
         let recv_tk = sema.get_type_kind(recv_tid)
         if recv_tk == TypeKind.TY_PTR or recv_tk == TypeKind.TY_REF:
-            recv_tid = sema.resolve_alias(sema.get_type_d0(recv_tid))
+            recv_tid = sema.resolve_alias(sema.get_type_d0(recv_tid) as TypeId)
         if sema.get_type_kind(recv_tid) == TypeKind.TY_GENERIC_INST and generic_inst_base_name(recv_tid as i32) == "Atomic":
             if sema.get_generic_inst_arg_count(recv_tid as i32) > 0:
                 return sema.get_generic_inst_arg(recv_tid as i32, 0)
@@ -4679,7 +4675,7 @@ impl CCodegen:
         let hinted = local_usage_hint_tid(body, dst_local)
         if hinted != 0 and is_void_tid(hinted) == false:
             return hinted
-        let resolved = sema.resolve_alias(dest_tid)
+        let resolved = sema.resolve_alias(dest_tid as TypeId)
         let tk = sema.get_type_kind(resolved)
         if tk == TypeKind.TY_STRUCT or tk == TypeKind.TY_PTR or tk == TypeKind.TY_REF:
             return dest_tid
@@ -4890,7 +4886,7 @@ impl CCodegen:
         let wanted = "." ++ raw
         let arg_count = call_arg_count(body, args_id)
         var out = ""
-        for si in 0..sema.sig_names.len():
+        for si in sig_candidates(cc_base_name(raw)):
             let sym = sema.sig_names[si]
             if only_local_defs != 0 and has_body_for_sym(sym) == false:
                 continue
@@ -4932,7 +4928,7 @@ impl CCodegen:
         sema.resolve_alias(first_arg_tid as TypeId) as i32
 
     fn type_owner_text(tid: i32) -> str:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == 0:
             return ""
         if sema.get_type_kind(resolved) == TypeKind.TY_STRUCT:
@@ -5037,7 +5033,7 @@ impl CCodegen:
             return
         if field_cache_lookup(struct_tid, field_sym) != -1234567:
             return
-        field_cache_store(struct_tid, field_sym, sema.resolve_alias(tid))
+        field_cache_store(struct_tid, field_sym, sema.resolve_alias(tid as TypeId))
 
 // The local statement `stmt_id` assigns as a whole, or -1.
 fn cc_direct_assign_local(body: &MirBody, stmt_id: i32) -> i32:
@@ -5197,7 +5193,7 @@ impl CCodegen:
                 if fields_id < 0 or fields_id >= body.agg_field_starts.len():
                     continue
                 let dst_tid = place_tid_no_infer(body, body.stmt_d0[stmt_id])
-                let dst_resolved = sema.resolve_alias(dst_tid)
+                let dst_resolved = sema.resolve_alias(dst_tid as TypeId)
                 if sema.get_type_kind(dst_resolved) != TypeKind.TY_STRUCT:
                     continue
                 let field_start = body.agg_field_starts[fields_id]
@@ -5278,19 +5274,22 @@ impl CCodegen:
         let wanted = "." ++ raw
         let arg_count = call_arg_count(body, args_id)
         var out = ""
-        for si in 0..sema.sig_names.len():
-            if sema.sig_get_param_count(si as i32) != arg_count:
-                continue
-            let sym_text = cc_intern_resolve(intern, sema.sig_names[si])
-            if cc_str_ends_with(sym_text, wanted) == false:
-                continue
-            let owner = cc_owner_prefix(sym_text)
-            if owner.len() == 0:
-                continue
-            if out.len() == 0:
-                out = owner
-            else if out != owner:
-                return ""
+        match sig_base_index.get(raw):
+            .None => return ""
+            .Some(cands) =>
+                for si in cands:
+                    if sema.sig_get_param_count(si) != arg_count:
+                        continue
+                    let sym_text = cc_intern_resolve(intern, sema.sig_names[si])
+                    if cc_str_ends_with(sym_text, wanted) == false:
+                        continue
+                    let owner = cc_owner_prefix(sym_text)
+                    if owner.len() == 0:
+                        continue
+                    if out.len() == 0:
+                        out = owner
+                    else if out != owner:
+                        return ""
         out
 
     fn local_owner_hint_depth(body: &MirBody, local_id: i32, depth: i32) -> str:
@@ -5473,7 +5472,7 @@ impl CCodegen:
         let want_ret_tid = call_dest_expected_tid(body, dest_place)
         var match_sym: i32 = 0
         var match_score = -1
-        for si in 0..sema.sig_names.len():
+        for si in sig_owner_method_candidates(owner_text, raw):
             let sym: i32 = sema.sig_names[si]
             if only_local_defs != 0 and has_body_for_sym(sym) == false:
                 continue
@@ -5609,7 +5608,7 @@ impl CCodegen:
             return ""
         if cc_str_contains_dot(raw):
             return ""
-        let first_kind = sema.get_type_kind(call_first_arg_resolved_tid(body, args_id))
+        let first_kind = sema.get_type_kind((call_first_arg_resolved_tid(body, args_id)) as TypeId)
         if first_kind != TypeKind.TY_STR:
             return ""
         let argc = call_arg_count(body, args_id)
@@ -5637,7 +5636,7 @@ impl CCodegen:
             return 0
         if cc_str_contains_dot(raw):
             return 0
-        let first_kind = sema.get_type_kind(call_first_arg_resolved_tid(body, args_id))
+        let first_kind = sema.get_type_kind((call_first_arg_resolved_tid(body, args_id)) as TypeId)
         if first_kind != TypeKind.TY_STR:
             return 0
         let argc = call_arg_count(body, args_id)
@@ -5667,7 +5666,11 @@ impl CCodegen:
         let callee_sym = call_callee_fn_sym(body, callee_operand)
         let callee_hint = callee_field_hint(callee_sym)
         let first_owner_tid = call_first_arg_resolved_tid(body, args_id)
-        let first_owner = type_owner_text(first_owner_tid)
+        let first_owner =
+            if first_owner_tid > 0 and sema.get_type_kind(first_owner_tid as TypeId) == TypeKind.TY_GENERIC_INST:
+                generic_inst_base_name(first_owner_tid)
+            else:
+                type_owner_text(first_owner_tid)
         let recv_is_list =
             if callee_hint == CcCalleeHint.LIST_RECV:
                 1
@@ -5721,11 +5724,11 @@ impl CCodegen:
 
         let first_place = call_first_arg_place_id(body, args_id)
         let place_kind = if first_place >= 0: infer_place_kind(body, first_place) else: CcPlaceKind.UNKNOWN
-        let first_tid = sema.resolve_alias(call_first_arg_resolved_tid(body, args_id))
+        let first_tid = sema.resolve_alias((call_first_arg_resolved_tid(body, args_id)) as TypeId)
         let first_tk = sema.get_type_kind(first_tid)
         var first_atomic_tid = first_tid
         if first_tk == TypeKind.TY_PTR or first_tk == TypeKind.TY_REF:
-            first_atomic_tid = sema.resolve_alias(sema.get_type_d0(first_tid))
+            first_atomic_tid = sema.resolve_alias(sema.get_type_d0(first_tid) as TypeId)
         let recv_is_atomic =
             if sema.get_type_kind(first_atomic_tid) == TypeKind.TY_GENERIC_INST and generic_inst_base_name(first_atomic_tid as i32) == "Atomic":
                 1
@@ -5918,7 +5921,7 @@ impl CCodegen:
             if dst != 0 and is_void_tid(dst) == false:
                 return dst
             return sema.ty_i32 as i32
-        if kind == CcBuiltin.ABS or kind == CcBuiltin.MATH_FN:
+        if kind == CcBuiltin.MATH_FN:
             let hinted = call_dest_expected_tid(body, dest_place)
             if hinted != 0 and is_void_tid(hinted) == false:
                 return hinted
@@ -6126,7 +6129,7 @@ impl CCodegen:
         if ok == OperandKind.OK_COPY or ok == OperandKind.OK_MOVE:
             let callee_tid = sema.callable_any_fn_type(operand_tid(body, callee_operand) as TypeId)
             if callee_tid != 0:
-                return sema.get_type_d2(callee_tid)
+                return sema.get_type_d2(callee_tid as TypeId)
             let local_id = place_local_id(body, od)
             if local_id >= 0 and place_is_direct_local(body, od, local_id):
                 let local_fn_sym = local_assigned_fn_sym(body, local_id)
@@ -6176,7 +6179,7 @@ impl CCodegen:
 
     mut fn infer_local_tid_impl(body: &MirBody, local_id: i32) -> i32:
         let declared = local_declared_tid(body, local_id)
-        let declared_resolved = sema.resolve_alias(declared)
+        let declared_resolved = sema.resolve_alias(declared as TypeId)
         let allow_container_receiver_infer =
             if is_void_tid(declared) == false and sema.get_type_kind(declared_resolved) != TypeKind.TY_ERR:
                 0
@@ -6260,12 +6263,16 @@ impl CCodegen:
                     return sema.ty_i64 as i32
                 if rk == RvalueKind.RK_SLICE:
                     let base_tid = place_tid(body, d0)
-                    let base_resolved = sema.resolve_alias(base_tid)
+                    let base_resolved = sema.resolve_alias(base_tid as TypeId)
                     let base_kind = sema.get_type_kind(base_resolved)
                     if base_kind == TypeKind.TY_ARRAY:
                         return sema.find_exact_type(TypeKind.TY_SLICE, sema.get_type_d0(base_resolved), 0, 0) as i32
                     if base_kind == TypeKind.TY_SLICE:
                         return base_resolved as i32
+                    if c_type(base_resolved as i32, 0) == "with_vec":
+                        let elem_tid = list_element_tid(base_resolved as i32)
+                        if elem_tid != 0:
+                            return sema.find_exact_type(TypeKind.TY_SLICE, elem_tid, 0, 0) as i32
 
         if recv_hint != 0 and is_void_tid(recv_hint) == false:
             return recv_hint
@@ -6278,7 +6285,7 @@ impl CCodegen:
         if cache_hit != -1234567:
             return cache_hit
         let declared = local_declared_tid(body, local_id)
-        let declared_resolved = sema.resolve_alias(declared)
+        let declared_resolved = sema.resolve_alias(declared as TypeId)
         let declared_kind = sema.get_type_kind(declared_resolved)
         if local_id == 0:
             local_infer_cache_store(body.fn_sym, local_id, declared)
@@ -6394,7 +6401,7 @@ impl CCodegen:
         let callee_fn_sym = call_callee_fn_sym(body, callee_operand)
         let callee_is_runtime_extern = callee_sig >= 0 and callee_fn_sym != 0 and callee_is_bodiless(body, callee_operand)
         let callee_fn_tid = if callee_sig >= 0: 0 else: callee_fn_type_from_operand(body, callee_operand)
-        let callee_param_count = if callee_sig >= 0: sema.sig_get_param_count(callee_sig) else if callee_fn_tid != 0: sema.get_type_d1(callee_fn_tid) else: 0
+        let callee_param_count = if callee_sig >= 0: sema.sig_get_param_count(callee_sig) else if callee_fn_tid != 0: sema.get_type_d1(callee_fn_tid as TypeId) else: 0
         if with_getenv_str("WITH_TRACE_CARGS").len() > 0:
             with_eprint(f"[cargs] extern={callee_extern_name} sig={callee_sig} fn_tid={callee_fn_tid} params={callee_param_count} argc={count}")
         var out = ""
@@ -6438,7 +6445,7 @@ impl CCodegen:
             // If the argument is a struct value but the callee expects a pointer, emit &
             if i < callee_param_count:
                 let p_tid = if callee_sig >= 0: sema.sig_param_type(callee_sig, i) else: sema.fn_type_param_type(callee_fn_tid, i)
-                let p_resolved = sema.resolve_alias(p_tid)
+                let p_resolved = sema.resolve_alias(p_tid as TypeId)
                 let p_tk = sema.get_type_kind(p_resolved)
                 if p_tk == TypeKind.TY_FN:
                     let fat_arg_sym = operand_ck_fn_sym(body, op_id)
@@ -6452,7 +6459,7 @@ impl CCodegen:
                     let p_inner_tid = sema.resolve_alias(sema.get_type_d0(p_resolved) as TypeId)
                     let p_inner_tk = sema.get_type_kind(p_inner_tid)
                     let arg_tid_for_ptr = operand_tid(body, op_id)
-                    let arg_resolved_for_ptr = sema.resolve_alias(arg_tid_for_ptr)
+                    let arg_resolved_for_ptr = sema.resolve_alias(arg_tid_for_ptr as TypeId)
                     let arg_tk_for_ptr = sema.get_type_kind(arg_resolved_for_ptr)
                     if (p_inner_tk == TypeKind.TY_FN or p_inner_tk == TypeKind.TY_EXTERN_FN) and (arg_tk_for_ptr == TypeKind.TY_FN or arg_tk_for_ptr == TypeKind.TY_EXTERN_FN):
                         out = out ++ arg_text
@@ -6505,7 +6512,7 @@ impl CCodegen:
                         out = out ++ "(*(" ++ arg_text ++ "))"
                         continue
                     let arg_tid = operand_tid(body, op_id)
-                    let arg_resolved = sema.resolve_alias(arg_tid)
+                    let arg_resolved = sema.resolve_alias(arg_tid as TypeId)
                     let arg_tk = sema.get_type_kind(arg_resolved)
                     if arg_tk == TypeKind.TY_PTR or arg_tk == TypeKind.TY_REF:
                         out = out ++ "(*(" ++ arg_text ++ "))"
@@ -6528,7 +6535,7 @@ impl CCodegen:
     // reference to one (`&&str`, `&mut str`) is dereferenced down to it.
     mut fn str_value_text(body: &MirBody, op_id: i32) -> str:
         var rendered = operand_text(body, op_id)
-        var tid = sema.resolve_alias(operand_tid(body, op_id)) as i32
+        var tid = sema.resolve_alias((operand_tid(body, op_id)) as TypeId) as i32
         while sema.get_type_kind(tid as TypeId) == TypeKind.TY_REF and not sema.type_layout_is_str_view(tid) and tid_is_str_or_str_view(tid):
             rendered = "(*(" ++ rendered ++ "))"
             tid = sema.resolve_alias(sema.get_type_d0(tid as TypeId) as TypeId) as i32
@@ -6601,6 +6608,8 @@ fn cc_builtin_from_mir_intrinsic(intrinsic: MirIntrinsic) -> CcBuiltin:
 
     if intrinsic == MirIntrinsic.LIST_REMOVE: return CcBuiltin.LIST_REMOVE
     if intrinsic == MirIntrinsic.LIST_MAKE_UNIQUE: return CcBuiltin.LIST_MAKE_UNIQUE
+    if intrinsic == MirIntrinsic.LIST_CAN_STEAL: return CcBuiltin.LIST_CAN_STEAL
+    if intrinsic == MirIntrinsic.LIST_STEAL: return CcBuiltin.LIST_STEAL
     if intrinsic == MirIntrinsic.MAP_MAKE_UNIQUE: return CcBuiltin.MAP_MAKE_UNIQUE
     if intrinsic == MirIntrinsic.MAP_NEW: return CcBuiltin.MAP_NEW
     if intrinsic == MirIntrinsic.MAP_INSERT: return CcBuiltin.MAP_INSERT
@@ -6654,7 +6663,6 @@ fn cc_builtin_from_mir_intrinsic(intrinsic: MirIntrinsic) -> CcBuiltin:
     if intrinsic == MirIntrinsic.CLZ: return CcBuiltin.CLZ
     if intrinsic == MirIntrinsic.CTZ: return CcBuiltin.CTZ
     if intrinsic == MirIntrinsic.BITREVERSE: return CcBuiltin.BITREVERSE
-    if intrinsic == MirIntrinsic.ABS: return CcBuiltin.ABS
     // §14.7: the cancellation checks MIR places after a call that may
     // suspend (#1985) are calls of the fiber runtime's own functions.
     if intrinsic == MirIntrinsic.FIBER_IS_CANCELLED: return CcBuiltin.FIBER_IS_CANCELLED
@@ -6773,6 +6781,29 @@ impl CCodegen:
             let elem = list_element_tid(recv_value_tid(body, args_id))
             return list_make_unique_text(recv_ptr, elem) ++ f"    goto bb{next_bb};"
 
+        if kind == CcBuiltin.LIST_CAN_STEAL:
+            if argc < 1:
+                fail("list can-steal expects one argument")
+                return "    abort();"
+            let recv_ptr = list_recv_ptr_text(body, args_id)
+            let es = list_recv_elem_sizeof_text(body, args_id)
+            var out = "    " ++ cc_lbrace() ++ " with_vec* __sv = " ++ recv_ptr ++ ";"
+            if has_ret != 0:
+                out = out ++ " " ++ place_text(body, dest_place) ++ " = (__sv != NULL && __sv->start >= 0 && __sv->ptr != NULL && __sv->cap > 0 && with_vec_is_unique((uint8_t*)__sv, (int64_t)" ++ es ++ ") != 0);"
+            out = out ++ " " ++ cc_rbrace() ++ "\n"
+            return out ++ f"    goto bb{next_bb};"
+
+        if kind == CcBuiltin.LIST_STEAL:
+            if argc < 1:
+                fail("list steal expects one argument")
+                return "    abort();"
+            let recv_ptr = list_recv_ptr_text(body, args_id)
+            var out = "    " ++ cc_lbrace() ++ " with_vec* __sv = " ++ recv_ptr ++ ";"
+            if has_ret != 0:
+                out = out ++ " " ++ place_text(body, dest_place) ++ " = *__sv;"
+            out = out ++ " __sv->ptr = NULL; __sv->len = 0; __sv->cap = 0; __sv->start = 0; " ++ cc_rbrace() ++ "\n"
+            return out ++ f"    goto bb{next_bb};"
+
         if kind == CcBuiltin.MAP_MAKE_UNIQUE:
             // D120 stage 2: the same before a mutation of a value HashMap or
             // HashSet; the handle slot is rewritten when the table is copied.
@@ -6825,7 +6856,7 @@ impl CCodegen:
                 let dst_tid = if dst_local >= 0 and dst_local < body.local_type_ids.len(): body.local_type_ids[dst_local] else: 0
                 let key_tid = hashmap_key_tid(dst_tid)
                 // A set's value is a present marker, i64 as a set literal's is.
-                let is_set = key_tid != 0 and generic_inst_base_name(sema.resolve_alias(dst_tid) as i32) == "HashSet"
+                let is_set = key_tid != 0 and generic_inst_base_name(sema.resolve_alias(dst_tid as TypeId) as i32) == "HashSet"
                 let val_tid = hashmap_value_tid(dst_tid)
                 if key_tid == 0 or is_void_tid(key_tid) or (not is_set and (val_tid == 0 or is_void_tid(val_tid))):
                     fail(f"emit-c: `HashMap.new()` in `{cc_intern_resolve(intern, body.fn_sym)}` has no map type at its destination (MIR type {dst_tid})")
@@ -6890,15 +6921,14 @@ impl CCodegen:
             var borrowed_carrier = false
             if sema.get_type_kind(opt_resolved) == TypeKind.TY_REF and sema.get_type_d1(opt_resolved) == 0:
                 let carrier_candidate = sema.resolve_alias(sema.get_type_d0(opt_resolved) as TypeId)
-                if sema.get_type_kind(carrier_candidate) == TypeKind.TY_GENERIC_INST:
-                    let carrier_base = sema.get_generic_inst_base(carrier_candidate as i32)
-                    if carrier_base == sema.syms.option or carrier_base == sema.syms.result:
-                        carrier_tid = carrier_candidate as i32
-                        borrowed_carrier = true
+                let carrier_sg = sema.std_generic_of(carrier_candidate as i32)
+                if carrier_sg == StdGeneric.Option or carrier_sg == StdGeneric.Result:
+                    carrier_tid = carrier_candidate as i32
+                    borrowed_carrier = true
             if type_is_payload_enum(carrier_tid):
                 let carrier_resolved = sema.resolve_alias(carrier_tid as TypeId)
                 let carrier_text = if borrowed_carrier: "(*(" ++ opt_text ++ "))" else: opt_text
-                let is_result = sema.get_type_kind(carrier_resolved) == TypeKind.TY_GENERIC_INST and sema.get_generic_inst_base(carrier_resolved as i32) == sema.syms.result
+                let is_result = sema.std_generic_of(carrier_resolved as i32) == StdGeneric.Result
                 let ok_variant = if is_result: payload_enum_named_variant(carrier_tid, sema.syms.ok) else: payload_enum_named_variant(carrier_tid, sema.syms.some)
                 let payload_variant = if ok_variant >= 0: ok_variant else: payload_enum_single_payload_variant(carrier_tid)
                 if payload_variant < 0:
@@ -6927,7 +6957,7 @@ impl CCodegen:
                     if borrowed_carrier:
                         let payload_tid = sema.type_reflection_variant_payload_type_frozen(carrier_tid, payload_variant, 0)
                         let payload_resolved = sema.resolve_alias(payload_tid as TypeId)
-                        if sema.get_type_kind(payload_resolved) == TypeKind.TY_REF:
+                        if sema.get_type_kind(payload_resolved) == TypeKind.TY_REF or sema.get_type_kind(payload_resolved) == TypeKind.TY_STR:
                             out = out ++ "    " ++ dst ++ " = " ++ payload_text ++ ";\n"
                         else:
                             out = out ++ "    " ++ dst ++ " = &(" ++ payload_text ++ ");\n"
@@ -7165,7 +7195,7 @@ impl CCodegen:
                 if dest_tid == 0 or is_void_tid(dest_tid):
                     fail("emit-c: a map slot's key or value has no destination type")
                     return "    abort();"
-                let dest_is_view = sema.get_type_kind(sema.resolve_alias(dest_tid)) == TypeKind.TY_REF
+                let dest_is_view = sema.get_type_kind(sema.resolve_alias(dest_tid as TypeId)) == TypeKind.TY_REF
                 value = if dest_is_view: ref_from_slot_ptr_text(at, dest_tid) else: "(*(" ++ c_type(dest_tid, 0) ++ "*)" ++ at ++ ")"
                 // D100: no unchecked helpers; a dead slot has nothing to read.
                 slot_guard = "    if (!with_hashmap_slot_occupied(" ++ map_ptr ++ ", " ++ slot ++ ")) with_panic(WITH_STR_LIT(\"map slot holds no entry: slot_key/slot_value read a removed or out-of-range slot\"), WITH_STR_LIT(\"\"), 0);\n"
@@ -7272,18 +7302,6 @@ impl CCodegen:
                 out = out ++ "    " ++ place_text(body, dest_place) ++ " = (" ++ c_type(ret_tid, 0) ++ ")(" ++ bit_intrinsic_text(kind, operand_tid(body, operand), val) ++ ");\n"
             else:
                 out = out ++ "    (void)0;\n"
-            out = out ++ f"    goto bb{next_bb};"
-            return out
-
-        if kind == CcBuiltin.ABS:
-            if argc < 1:
-                fail("abs expects one argument")
-                return "    abort();"
-            let abv = operand_text(body, call_arg_operand(body, args_id, 0))
-            var out = ""
-            if has_ret != 0:
-                let dst = place_text(body, dest_place)
-                out = out ++ "    " ++ dst ++ " = (" ++ abv ++ ") < 0 ? -(" ++ abv ++ ") : (" ++ abv ++ ");\n"
             out = out ++ f"    goto bb{next_bb};"
             return out
 
@@ -7414,11 +7432,14 @@ impl CCodegen:
                 fail("fmt.to_str expects one argument")
                 return "    abort();"
             let val_operand = call_arg_operand(body, args_id, 0)
-            let val_text = operand_text(body, val_operand)
+            var val_text = operand_text(body, val_operand)
             var val_tid = operand_tid(body, val_operand)
             if val_tid == 0 or is_void_tid(val_tid):
                 val_tid = sema.ty_i64 as i32
-            let resolved = sema.resolve_alias(val_tid as TypeId)
+            var resolved = sema.resolve_alias(val_tid as TypeId)
+            while sema.get_type_kind(resolved) == TypeKind.TY_REF and not sema.type_layout_is_str_view(resolved as i32):
+                val_text = "(*(" ++ val_text ++ "))"
+                resolved = sema.resolve_alias(sema.get_type_d0(resolved) as TypeId)
             let tk = fmt_value_kind(resolved as i32)
             // A payload enum — a declared one or a generic instance such as
             // Option[&str] — formats its variant and payload, as
@@ -7544,15 +7565,15 @@ impl CCodegen:
 
     // The spelling of a `sizeof[T]` type argument, for diagnostics.
     fn type_arg_text(type_node: i32) -> str:
-        let kind = ast.kind(type_node)
+        let kind = ast.kind(type_node as NodeId)
         if kind == NodeKind.NK_IDENT or kind == NodeKind.NK_TYPE_NAMED:
-            return cc_intern_resolve(intern, ast.get_data0(type_node))
+            return cc_intern_resolve(intern, ast.get_data0(type_node as NodeId))
         // `sizeof[PullCore[G]]` parses as an index expression, which the
         // type renderer does not spell.
         if kind == NodeKind.NK_INDEX:
-            var text = type_arg_text(ast.get_data0(type_node)) ++ "[" ++ type_arg_text(ast.get_data1(type_node))
-            if ast.get_data2(type_node) != 0:
-                text = text ++ ", " ++ type_arg_text(ast.get_data2(type_node))
+            var text = type_arg_text(ast.get_data0(type_node as NodeId)) ++ "[" ++ type_arg_text(ast.get_data1(type_node as NodeId))
+            if ast.get_data2(type_node as NodeId) != 0:
+                text = text ++ ", " ++ type_arg_text(ast.get_data2(type_node as NodeId))
             return text ++ "]"
         render_type_expr(ast, intern, type_node as NodeId)
 
@@ -7567,18 +7588,18 @@ impl CCodegen:
 
     fn generic_call_type_arg_node(body: &MirBody, args_id: i32) -> i32:
         let call_node = body.call_ast_node(args_id)
-        if call_node <= 0 or call_node >= ast.node_count() or ast.kind(call_node) != NodeKind.NK_CALL:
+        if call_node <= 0 or call_node >= ast.node_count() or ast.kind(call_node as NodeId) != NodeKind.NK_CALL:
             return 0
-        let callee = ast.get_data0(call_node)
-        let callee_kind = ast.kind(callee)
+        let callee = ast.get_data0(call_node as NodeId)
+        let callee_kind = ast.kind(callee as NodeId)
         if callee_kind == NodeKind.NK_TYPE_GENERIC:
-            let start = ast.get_data1(callee)
-            let count = ast.get_data2(callee)
+            let start = ast.get_data1(callee as NodeId)
+            let count = ast.get_data2(callee as NodeId)
             if count != 1:
                 return 0
             return ast.get_extra(start)
         if callee_kind == NodeKind.NK_INDEX:
-            return ast.get_data1(callee)
+            return ast.get_data1(callee as NodeId)
         0
 
     mut fn emit_builtin_generic_call_term(body: &MirBody, callee_operand: i32, args_id: i32, dest_place: i32, next_bb: i32) -> str:
@@ -7800,8 +7821,8 @@ impl CCodegen:
         let base_tid = local_declared_tid(body, lid)
         if is_void_tid(base_tid):
             return false
-        let base_resolved = sema.resolve_alias(base_tid)
-        let want_resolved = sema.resolve_alias(struct_tid)
+        let base_resolved = sema.resolve_alias(base_tid as TypeId)
+        let want_resolved = sema.resolve_alias(struct_tid as TypeId)
         if sema.get_type_kind(base_resolved) != TypeKind.TY_STRUCT:
             return false
         if sema.get_type_kind(want_resolved) != TypeKind.TY_STRUCT:
@@ -7886,7 +7907,7 @@ impl CCodegen:
         var base_tid = local_effective_tid(body, lid)
         if is_void_tid(base_tid):
             base_tid = local_declared_tid(body, lid)
-        let base_resolved = sema.resolve_alias(base_tid)
+        let base_resolved = sema.resolve_alias(base_tid as TypeId)
         if sema.get_type_kind(base_resolved) != TypeKind.TY_STRUCT:
             return
         field_cache_record(base_resolved, field_sym, tid)
@@ -7956,7 +7977,7 @@ impl CCodegen:
         in_field_cache_build = 0
 
     mut fn infer_struct_field_tid_from_usage(struct_tid: i32, field_sym: i32) -> i32:
-        let resolved_struct = sema.resolve_alias(struct_tid)
+        let resolved_struct = sema.resolve_alias(struct_tid as TypeId)
         if resolved_struct == 0:
             return 0
         if sema.get_type_kind(resolved_struct) != TypeKind.TY_STRUCT:
@@ -8204,7 +8225,7 @@ impl CCodegen:
         // carrier/reset locals. It has the same C representation as List[T].
         if tid == CC_PSEUDO_TID_LIST:
             return "(with_vec)" ++ cc_lbrace() ++ "0" ++ cc_rbrace()
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         let tk = sema.get_type_kind(resolved)
         if tk == TypeKind.TY_BOOL:
             return "false"
@@ -8246,7 +8267,7 @@ impl CCodegen:
             line_file_id = -1
             line_file_path = ""
             return
-        line_file_id = sema.ast.file(fn_node) as i32
+        line_file_id = sema.ast.file(fn_node as NodeId) as i32
         line_file_path = source_path
         for si in 0..sema.source_text_file_ids.len():
             if sema.source_text_file_ids[si] == FileId(line_file_id):
@@ -8266,7 +8287,7 @@ impl CCodegen:
                     return "    /* dead aggregate temp */"
             let dst_place = place_text(body, d0)
             let dst_tid = place_tid(body, d0)
-            let dst_resolved = sema.resolve_alias(dst_tid)
+            let dst_resolved = sema.resolve_alias(dst_tid as TypeId)
             let dst_tk = sema.get_type_kind(dst_resolved)
             // §2.5.1: the reset-on-move blank is all-zero bytes, padding
             // included: the drop guard reads every byte (#983).
@@ -8312,8 +8333,8 @@ impl CCodegen:
                 if arr_init.len() > 0:
                     return "    " ++ cc_lbrace() ++ " " ++ c_decl(dst_tid, "__with_arr_tmp") ++ " = " ++ arr_init ++ "; memcpy(" ++ dst_place ++ ", __with_arr_tmp, sizeof(" ++ dst_place ++ ")); " ++ cc_rbrace()
                 let rv_tid = rvalue_tid(body, d1)
-                let rv_resolved = if rv_tid != 0: sema.resolve_alias(rv_tid) else: 0
-                let rv_tk = if rv_resolved != 0: sema.get_type_kind(rv_resolved) else: 0
+                let rv_resolved = if rv_tid != 0: sema.resolve_alias(rv_tid as TypeId) else: 0
+                let rv_tk = if rv_resolved != 0: sema.get_type_kind(rv_resolved as TypeId) else: 0
                 if rv_tk == TypeKind.TY_ARRAY:
                     return "    memcpy(" ++ dst_place ++ ", " ++ rval ++ ", sizeof(" ++ dst_place ++ "));"
                 // Scalar to array: write scalar bytes into array via temp
@@ -8341,8 +8362,8 @@ impl CCodegen:
                     return "    " ++ dst_place ++ " = " ++ zero_value_text(dst_tid) ++ ";"
                 // If the rvalue type doesn't match the struct destination, wrap
                 let rv_tid = rvalue_tid(body, d1)
-                let rv_resolved = if rv_tid != 0: sema.resolve_alias(rv_tid) else: 0
-                let rv_tk = if rv_resolved != 0: sema.get_type_kind(rv_resolved) else: 0
+                let rv_resolved = if rv_tid != 0: sema.resolve_alias(rv_tid as TypeId) else: 0
+                let rv_tk = if rv_resolved != 0: sema.get_type_kind(rv_resolved as TypeId) else: 0
                 var needs_wrap = rv_tk == TypeKind.TY_INT or rv_tk == TypeKind.TY_BOOL or rv_tk == TypeKind.TY_ENUM
                 if not needs_wrap and rv_resolved != 0 and rv_resolved != dst_resolved:
                     // Check C type strings before assuming incompatibility — pseudo List and
@@ -8370,7 +8391,7 @@ impl CCodegen:
             if rv_tid_for_copy != 0 and dst_tid != 0:
                 let dst_c_for_copy = c_type(dst_tid, 0)
                 let rv_c_for_copy = c_type(rv_tid_for_copy, 0)
-                let dst_resolved_for_copy = sema.resolve_alias(dst_tid)
+                let dst_resolved_for_copy = sema.resolve_alias(dst_tid as TypeId)
                 let dst_kind_for_copy = sema.get_type_kind(dst_resolved_for_copy)
                 let dst_is_str_view_for_copy = sema.type_layout_is_str_view(dst_resolved_for_copy as i32)
                 if (dst_kind_for_copy == TypeKind.TY_PTR or dst_kind_for_copy == TypeKind.TY_REF) and not dst_is_str_view_for_copy:
@@ -8447,7 +8468,7 @@ impl CCodegen:
                 return global_init_return_text(body.fn_sym)
             let sig_idx = body_sig_index(body.fn_sym)
             let ret_tid = if sig_idx >= 0: c_sig_return_type(sig_idx) else:
-                if body.local_type_ids.len() > 0: body.local_type_ids[0] else: sema.ty_void
+                if body.local_type_ids.len() > 0: body.local_type_ids[0] else: sema.ty_void as i32
             if is_void_tid(ret_tid):
                 return "    return;"
             if returns_array(ret_tid):
@@ -8535,7 +8556,7 @@ fn CollectFnTypes.new -> CollectFnTypes:
 
 impl CCodegen:
     mut fn collect_struct_types_from_tid(acc: CollectStructTypes, tid: i32) -> CollectStructTypes:
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == 0:
             return acc
         let tk = sema.get_type_kind(resolved)
@@ -8635,7 +8656,7 @@ impl CCodegen:
 
     mut fn collect_fn_types_from_tid(acc: CollectFnTypes, tid: i32) -> CollectFnTypes:
         var cur = acc
-        let resolved = sema.resolve_alias(tid)
+        let resolved = sema.resolve_alias(tid as TypeId)
         if resolved == 0:
             return cur
         if cur.seen_types.contains(resolved as i32):
@@ -8973,7 +8994,7 @@ impl CCodegen:
             if check_interrupted():
                 return ""
             let tid = ordered_item
-            let resolved = sema.resolve_alias(tid)
+            let resolved = sema.resolve_alias(tid as TypeId)
             if sema.get_type_kind(resolved) == TypeKind.TY_SLICE:
                 let name = struct_c_name(tid)
                 out = out ++ "typedef struct " ++ name ++ " " ++ name ++ ";\n"
@@ -8982,9 +9003,8 @@ impl CCodegen:
                 let name = struct_c_name(tid)
                 out = out ++ "typedef struct " ++ name ++ " " ++ name ++ ";\n"
                 continue
-            let name_sym = sema.get_type_d0(resolved)
             let count = sema.get_type_d2(resolved)
-            if sema.get_type_kind(resolved) == TypeKind.TY_STRUCT and count == 1 and sema.distinct_type_names.contains(name_sym):
+            if sema.get_type_kind(resolved) == TypeKind.TY_STRUCT and count == 1 and sema.type_is_distinct(resolved as i32):
                 continue  // distinct types get their typedef in the definition pass
             let name = struct_c_name(tid)
             out = out ++ "typedef " ++ record_keyword(tid) ++ " " ++ name ++ " " ++ name ++ ";\n"
@@ -8995,7 +9015,7 @@ impl CCodegen:
             if check_interrupted():
                 return ""
             let tid = ordered_item
-            let resolved = sema.resolve_alias(tid)
+            let resolved = sema.resolve_alias(tid as TypeId)
             let name = struct_c_name(resolved)
             if sema.get_type_kind(resolved) == TypeKind.TY_SLICE:
                 let elem_tid = sema.get_type_d0(resolved)
@@ -9095,7 +9115,7 @@ impl CCodegen:
             let count = sema.get_type_d2(resolved)
             // Distinct types (single-field wrapper) → emit as typedef to underlying C type
             let name_sym = sema.get_type_d0(resolved)
-            if count == 1 and sema.distinct_type_names.contains(name_sym):
+            if count == 1 and sema.type_is_distinct(resolved as i32):
                 let raw_field_tid: i32 = sema.type_extra[(start + 1)]
                 let field_sym: i32 = sema.type_extra[start]
                 let field_tid = effective_field_tid(resolved, field_sym, raw_field_tid)
@@ -9129,10 +9149,9 @@ impl CCodegen:
     // members end to end: pcre2's class_bits_storage was 64 bytes where the
     // model says 32, moving every later field of compile_block_8 (#2022).
     fn record_keyword(tid: i32) -> str:
-        let resolved = sema.resolve_alias(tid as TypeId)
-        let tk = sema.get_type_kind(resolved)
-        let name_sym = if tk == TypeKind.TY_STRUCT or tk == TypeKind.TY_GENERIC_INST: sema.get_type_d0(resolved) else: 0
-        if name_sym != 0 and sema.type_layout_struct_sub_kind(name_sym) == TypeDeclKind.Union: "union" else: "struct"
+        let resolved = sema.resolve_alias(tid as TypeId) as i32
+        let tk = sema.get_type_kind(resolved as TypeId)
+        if (tk == TypeKind.TY_STRUCT or tk == TypeKind.TY_GENERIC_INST) and sema.type_layout_struct_sub_kind_tid(resolved) == TypeDeclKind.Union: "union" else: "struct"
 
     // #2022: the C compiler proves an emitted record is TypeLayout's model
     // (with-abi.md §2): its size, its alignment and each field's offset. A
@@ -9468,14 +9487,13 @@ impl CCodegen:
     fn map_tid_is_minted(map_tid: i32) -> bool:
         if map_tid <= 0: return false
         let resolved = sema.resolve_alias(map_tid as TypeId) as i32
-        if sema.get_type_kind(resolved as TypeId) != TypeKind.TY_GENERIC_INST: return false
-        let base = sema.get_generic_inst_base(resolved)
+        let sg = sema.std_generic_of(resolved)
         let count = sema.get_type_d2(resolved as TypeId)
-        let declared = if base == sema.syms.hashmap: 2 else: if base == sema.syms.hashset: 1 else: -1
+        let declared = if sg == StdGeneric.HashMap: 2 else: if sg == StdGeneric.HashSet: 1 else: -1
         if declared < 0 or count != declared + 1: return false
         let hasher = sema.resolve_alias(sema.get_generic_inst_arg(resolved, declared) as TypeId)
         let name = sema.get_type_name(hasher)
-        name != 0 and sema.pool_resolve(name) == "Minted"
+        name != 0 and sema.pool_resolve(name) == "Minted" and sema.type_tid_std_tier(hasher as i32)
 
     fn prelude_block_declares(name: &str) -> bool:
         cc_str_starts_with(name, "with_str_") or cc_str_starts_with(name, "with_fmt_") or
@@ -9613,7 +9631,7 @@ impl CCodegen:
             return "static void " ++ fn_name ++ "(void)"
         let sig_idx = body_sig_index(fn_sym)
         let ret_tid = if sig_idx >= 0: c_sig_return_type(sig_idx) else:
-            if body.local_type_ids.len() > 0: body.local_type_ids[0] else: sema.ty_void
+            if body.local_type_ids.len() > 0: body.local_type_ids[0] else: sema.ty_void as i32
         var params = ""
         let param_count = if sig_idx >= 0: sema.sig_get_param_count(sig_idx) else: 0
         for i in 0..param_count:
@@ -9951,7 +9969,7 @@ impl CCodegen:
         for si in 0..sema.source_text_file_ids.len():
             if sema.source_text_file_ids[si] == file_id:
                 path = sema.source_text_names[si]
-        let line = sema.source_location_for_file_id(file_id, ast.get_start(node)).line + 1
+        let line = sema.source_location_for_file_id(file_id, ast.get_start(node as NodeId)).line + 1
         f"{path}:{line}"
 
     // Register every CK_CLOSURE constant of the module, in body then
@@ -9973,7 +9991,7 @@ impl CCodegen:
                     fail(f"emit-c: the closure at {site} has no retained MIR body")
                     return
                 let closure_body = mir_body_at(body_idx)
-                let kind = sema.get_type_kind(sema.resolve_alias(closure_body.anonymous_type))
+                let kind = sema.get_type_kind(sema.resolve_alias(closure_body.anonymous_type as TypeId))
                 if kind == TypeKind.TY_EXTERN_FN:
                     fail(f"emit-c does not support a closure used as a C function pointer ({site})")
                     return
@@ -9981,7 +9999,7 @@ impl CCodegen:
                     fail(f"emit-c: the closure at {site} has a non-callable type")
                     return
                 let env_kind = closure_env_kind_for(closure_body, node)
-                closure_index_by_sym.insert(sym, closure_syms.len() as i32)
+                closure_index_by_sym.insert(sym, closure_syms.len())
                 closure_syms.push(sym)
                 closure_parents.push(body.fn_sym)
                 closure_nodes.push(node)
@@ -9996,8 +10014,10 @@ impl CCodegen:
         let count = body.anonymous_capture_count
         if count == 0:
             return CC_CLOSURE_ENV_NONE
-        // Sema's capture record decides (D62, D65), not the spelling.
-        if not sema.closure_env_owned(node):
+        if body.is_callable_adapter:
+            if not body.callable_adapter_owned:
+                return CC_CLOSURE_ENV_BY_PLACE
+        else if not sema.closure_env_owned(node):
             return CC_CLOSURE_ENV_BY_PLACE
         var offset: i64 = 0
         var max_align: i64 = 1
@@ -10028,7 +10048,7 @@ impl CCodegen:
         let body = closure_body_at(idx)
         for ci in 0..body.anonymous_capture_count:
             let tid = body.local_type_ids[ci + 1]
-            if sema.is_copy_frozen(tid as TypeId) == 0 and sema.get_type_kind(sema.resolve_alias(tid)) != TypeKind.TY_STR:
+            if sema.is_copy_frozen(tid as TypeId) == 0 and sema.get_type_kind(sema.resolve_alias(tid as TypeId)) != TypeKind.TY_STR:
                 return false
         true
 
@@ -10114,7 +10134,7 @@ impl CCodegen:
         if not closure_index_by_sym.contains(sym):
             fail(f"emit-c: closure at node {body.const_d0[const_id]} of {cc_intern_resolve(intern, body.fn_sym)} was not registered")
             return "0"
-        let idx: i32 = closure_index_by_sym.get(sym).unwrap()
+        let idx = closure_index_by_sym.get(sym).unwrap()
         let closure_body = closure_body_at(idx)
         let pair_ty = fn_type_c_name(body.const_types[const_id])
         let fn_name = closure_fn_name(idx)
@@ -10201,7 +10221,7 @@ impl CCodegen:
             return ""
         let fn_sym = body.fn_sym
         let ffi_decl = sema.fn_symbol_decl_node(fn_sym)
-        if ffi_decl > 0 and ast.is_ffi_stack_fn_node(ffi_decl):
+        if ffi_decl > 0 and ast.is_ffi_stack_fn_node(ffi_decl as NodeId):
             fail("@[ffi_stack] is not supported with --emit-c (function " ++ fn_c_name(fn_sym) ++ ")")
             return ""
         let sig_idx = body_sig_index(fn_sym)
@@ -10258,7 +10278,7 @@ impl CCodegen:
             if place_is_direct_local(body, dest_place, local_id) == false:
                 continue
             let declared_tid = local_declared_tid(body, local_id)
-            let declared_resolved = sema.resolve_alias(declared_tid)
+            let declared_resolved = sema.resolve_alias(declared_tid as TypeId)
             let declared_kind = sema.get_type_kind(declared_resolved)
             var needs_override = 0
             if is_void_tid(declared_tid) or declared_resolved == 0 or declared_kind == TypeKind.TY_ERR:
@@ -10302,17 +10322,17 @@ impl CCodegen:
             if local_global_sym(body, li) != 0:
                 continue
             let declared_tid = if li == 0 and sig_idx >= 0: c_sig_return_type(sig_idx) else:
-                if li < body.local_type_ids.len(): body.local_type_ids[li] else: sema.ty_i32
+                if li < body.local_type_ids.len(): body.local_type_ids[li] else: sema.ty_i32 as i32
             var use_tid = declared_tid
-            let declared_resolved = sema.resolve_alias(declared_tid)
+            let declared_resolved = sema.resolve_alias(declared_tid as TypeId)
             let declared_kind = sema.get_type_kind(declared_resolved)
             if is_void_tid(declared_tid) == false and declared_resolved != 0 and declared_kind != TypeKind.TY_ERR:
                 for oi in 0..call_override_locals.len():
                     if call_override_locals[oi] != li:
                         continue
                     let override_tid = call_override_tids[oi]
-                    let declared_kind_for_override = sema.get_type_kind(sema.resolve_alias(declared_tid))
-                    let override_kind = sema.get_type_kind(sema.resolve_alias(override_tid))
+                    let declared_kind_for_override = sema.get_type_kind(sema.resolve_alias(declared_tid as TypeId))
+                    let override_kind = sema.get_type_kind(sema.resolve_alias(override_tid as TypeId))
                     if declared_kind_for_override != override_kind or strict_type_match(declared_tid, override_tid) == false:
                         use_tid = override_tid
                     break
@@ -10322,7 +10342,7 @@ impl CCodegen:
             let copied_payload_enum_tid = cc_list_tid_at(copied_payload_enum_tids, li)
             if copied_payload_enum_tid != 0 and is_void_tid(copied_payload_enum_tid) == false:
                 use_tid = copied_payload_enum_tid
-            let use_resolved_before_infer = sema.resolve_alias(use_tid)
+            let use_resolved_before_infer = sema.resolve_alias(use_tid as TypeId)
             let use_kind_before_infer = sema.get_type_kind(use_resolved_before_infer)
             var should_infer_local = 0
             if is_void_tid(use_tid) or use_resolved_before_infer == 0 or use_kind_before_infer == TypeKind.TY_ERR:
@@ -10332,18 +10352,18 @@ impl CCodegen:
             if should_infer_local != 0:
                 let inferred_tid = infer_local_tid(body, li)
                 if inferred_tid != 0 and is_void_tid(inferred_tid) == false:
-                    let inferred_kind = sema.get_type_kind(sema.resolve_alias(inferred_tid))
+                    let inferred_kind = sema.get_type_kind(sema.resolve_alias(inferred_tid as TypeId))
                     if is_void_tid(use_tid) or use_kind_before_infer != inferred_kind or strict_type_match(use_tid, inferred_tid) == false:
                         use_tid = inferred_tid
             local_effective_cache.insert(cc_body_local_cache_key(body.fn_sym, li), use_tid)
-            let use_resolved = sema.resolve_alias(use_tid)
+            let use_resolved = sema.resolve_alias(use_tid as TypeId)
             let use_kind = sema.get_type_kind(use_resolved)
             var local_ty = if li == 0 and is_void_tid(use_tid): "int32_t" else: c_type(use_tid, 0)
             // If this local is assigned from RK_REF/RK_ADDR_OF, declare as pointer
             let ref_target_tid = cc_list_tid_at(ref_target_tids, li)
             if ref_target_tid != 0 and use_kind != TypeKind.TY_PTR and use_kind != TypeKind.TY_REF:
                 local_ty = c_type(ref_target_tid, 0)
-                let use_kind_for_ref = sema.get_type_kind(sema.resolve_alias(ref_target_tid))
+                let use_kind_for_ref = sema.get_type_kind(sema.resolve_alias(ref_target_tid as TypeId))
                 if use_kind_for_ref == TypeKind.TY_ARRAY:
                     local_ty = "void*"
                 else if use_kind_for_ref == TypeKind.TY_PTR or use_kind_for_ref == TypeKind.TY_REF:
@@ -10813,7 +10833,7 @@ impl CCodegen:
     mut fn drop_glue_body(lv: &str, resolved: i32) -> str:
         let tk = sema.get_type_kind(resolved as TypeId)
         // §4.5 (D75): a distinct type has its underlying type's destructor.
-        if tk == TypeKind.TY_STRUCT and sema.distinct_type_names.contains(sema.get_type_d0(resolved as TypeId)):
+        if tk == TypeKind.TY_STRUCT and sema.type_is_distinct(resolved):
             return "    " ++ drop_call_text(lv, sema.type_extra[(sema.get_type_d1(resolved as TypeId) + 1)], false) ++ "\n"
         if tk == TypeKind.TY_TUPLE:
             var out = ""
@@ -10926,14 +10946,15 @@ impl CCodegen:
                 return "    abort();\n"
             // #697/§2.5.1: a reset-on-move Box is null.
             return "    if ((" ++ lv ++ ") != NULL) " ++ cc_lbrace() ++ " " ++ drop_call_text("(*(" ++ lv ++ "))", box_pointee, true) ++ " with_free((void*)(" ++ lv ++ ")); " ++ cc_rbrace() ++ "\n"
-        if sema.type_symbol_is_std_rc_owner(base):
+        if sema.type_is_std_rc_inst(resolved):
             // RcControl {strong, value}: the last holder drops the payload
             // and frees both cells; Arc counts atomically.
             let payload = sema.get_generic_inst_arg(resolved, 0)
             let payload_c = c_type(payload, 0)
             let dec = if cc_intern_resolve(intern, base) == "Arc": "__atomic_sub_fetch((int64_t*)__c, 1, __ATOMIC_ACQ_REL) == 0" else: "--(*(int64_t*)__c) == 0"
             return "    " ++ cc_lbrace() ++ " uint8_t* __c = (uint8_t*)(" ++ lv ++ ").ptr; if (__c != NULL && " ++ dec ++ ") " ++ cc_lbrace() ++ " " ++ payload_c ++ "* __v = *(" ++ payload_c ++ "**)(__c + 8); " ++ drop_call_text("(*__v)", payload, false) ++ " with_free((void*)__v); with_free((void*)__c); " ++ cc_rbrace() ++ " " ++ cc_rbrace() ++ "\n"
-        if base == sema.syms.list:
+        let sg = sema.std_generic_of(resolved)
+        if sg == StdGeneric.List:
             let elem = sema.get_generic_inst_arg(resolved, 0)
             let elem_c = c_type(elem, 0)
             let es = "(int64_t)sizeof(" ++ elem_c ++ ")"
@@ -10942,20 +10963,19 @@ impl CCodegen:
                 elems = "for (int64_t __i = 0; __i < (" ++ lv ++ ").len; __i++) " ++ cc_lbrace() ++ " " ++ drop_call_text("((" ++ elem_c ++ "*)(" ++ lv ++ ").ptr)[__i]", elem, true) ++ " " ++ cc_rbrace() ++ " "
             // D120: only the buffer's last holder drops the elements and frees it.
             return "    if (with_vec_release_last(&(" ++ lv ++ "), " ++ es ++ ")) " ++ cc_lbrace() ++ " " ++ elems ++ "with_vec_free_buffer_at((" ++ lv ++ ").ptr, (" ++ lv ++ ").cap, " ++ es ++ ", (" ++ lv ++ ").start); (" ++ lv ++ ") = (with_vec)" ++ cc_lbrace() ++ "0" ++ cc_rbrace() ++ "; " ++ cc_rbrace() ++ "\n"
-        if base == sema.syms.hashmap or base == sema.syms.hashset:
+        if sg == StdGeneric.HashMap or sg == StdGeneric.HashSet:
             let entries = map_entries_glue_text(resolved, false)
             return "    " ++ cc_lbrace() ++ " uint8_t* __h = (uint8_t*)(intptr_t)(" ++ lv ++ "); if (__h != NULL && with_hashmap_release_last(__h)) " ++ cc_lbrace() ++ " " ++ entries ++ "with_hashmap_free(__h); " ++ cc_rbrace() ++ " (" ++ lv ++ ") = 0; " ++ cc_rbrace() ++ "\n"
-        if base == sema.syms.slotmap:
+        if sg == StdGeneric.SlotMap:
             let elem = sema.get_generic_inst_arg(resolved, 0)
             let elem_c = c_type(elem, 0)
             var elems = ""
             if glue_needed(elem):
                 elems = "int64_t __cap = with_slotmap_capacity(__h); for (int64_t __i = 0; __i < __cap; __i++) " ++ cc_lbrace() ++ " if (!with_slotmap_slot_occupied(__h, __i)) continue; " ++ drop_call_text("(*(" ++ elem_c ++ "*)with_slotmap_value_ptr_at(__h, __i))", elem, true) ++ " " ++ cc_rbrace() ++ " "
             return "    " ++ cc_lbrace() ++ " uint8_t* __h = (uint8_t*)(" ++ lv ++ ").ptr; if (__h != NULL) " ++ cc_lbrace() ++ " " ++ elems ++ "with_slotmap_free(__h); " ++ cc_rbrace() ++ " " ++ cc_rbrace() ++ "\n"
-        let base_name = cc_intern_resolve(intern, base)
-        if base_name == "Sender":
+        if sg == StdGeneric.Sender:
             return "    with_channel_release_sender((" ++ lv ++ ").handle);\n"
-        if base_name == "Receiver":
+        if sg == StdGeneric.Receiver:
             return "    with_channel_release_receiver((" ++ lv ++ ").handle);\n"
         ""
 
@@ -10991,7 +11011,10 @@ impl CCodegen:
                     let owner = sema.drop_owner_for_fn_symbol(fn_sym)
                     if owner != 0 and not drop_body_by_owner.contains(owner):
                         drop_body_by_owner.insert(owner, fn_sym)
-            sym = drop_body_by_owner.get(sema.get_type_d0(resolved as TypeId)) ?? 0
+            let owner_key = sema.method_owner_symbol_for_type(resolved)
+            sym = if owner_key != 0: (drop_body_by_owner.get(owner_key) ?? 0) else: 0
+            if sym == 0:
+                sym = drop_body_by_owner.get(sema.get_type_d0(resolved as TypeId)) ?? 0
         let body_sym = canonical_body_sym(sym)
         if body_sym == 0:
             fail("emit-c: the Drop impl of " ++ sema.type_name(resolved) ++ " has no lowered body to call")
@@ -11023,7 +11046,7 @@ impl CCodegen:
 
     mut fn copy_glue_body(lv: &str, resolved: i32) -> str:
         let tk = sema.get_type_kind(resolved as TypeId)
-        if tk == TypeKind.TY_STRUCT and sema.distinct_type_names.contains(sema.get_type_d0(resolved as TypeId)):
+        if tk == TypeKind.TY_STRUCT and sema.type_is_distinct(resolved):
             return "    " ++ copy_call_text(lv, sema.type_extra[(sema.get_type_d1(resolved as TypeId) + 1)]) ++ "\n"
         if tk == TypeKind.TY_STR:
             return "    with_str_retain(&(" ++ lv ++ "));\n"
@@ -11036,12 +11059,12 @@ impl CCodegen:
             let elem = sema.get_type_d0(resolved as TypeId)
             return f"    for (int64_t __i = 0; __i < {sema.get_type_d1(resolved as TypeId)}; __i++) " ++ cc_lbrace() ++ " " ++ copy_call_text(lv ++ "[__i]", elem) ++ " " ++ cc_rbrace() ++ "\n"
         if tk == TypeKind.TY_GENERIC_INST:
-            let base = sema.get_generic_inst_base(resolved)
+            let sg = sema.std_generic_of(resolved)
             // D120 stage 2: a HashMap or HashSet of values shares its table.
-            if base == sema.syms.hashmap or base == sema.syms.hashset:
+            if sg == StdGeneric.HashMap or sg == StdGeneric.HashSet:
                 return "    if ((" ++ lv ++ ") != 0) with_hashmap_retain((uint8_t*)(intptr_t)(" ++ lv ++ "));\n"
             // D120: a List of values shares its buffer.
-            if base == sema.syms.list:
+            if sg == StdGeneric.List:
                 return "    with_vec_retain(&(" ++ lv ++ "), (int64_t)sizeof(" ++ c_type(sema.get_generic_inst_arg(resolved, 0), 0) ++ "));\n"
         if type_is_payload_enum(resolved) and not option_is_nullable_pointer(resolved):
             var out = "    switch ((" ++ lv ++ ").tag) " ++ cc_lbrace() ++ "\n"
@@ -11174,14 +11197,14 @@ impl CCodegen:
         if tk == TypeKind.TY_TUPLE or tk == TypeKind.TY_ARRAY:
             return true
         // §4.5: a distinct type is its underlying type in C (a typedef).
-        if tk == TypeKind.TY_STRUCT and sema.distinct_type_names.contains(sema.get_type_d0(resolved as TypeId)):
+        if tk == TypeKind.TY_STRUCT and sema.type_is_distinct(resolved):
             return key_type_has_walk(sema.resolve_alias(sema.type_extra[(sema.get_type_d1(resolved as TypeId) + 1)] as TypeId) as i32)
         if tk == TypeKind.TY_STRUCT:
             return true
         if type_is_payload_enum(resolved):
             return true
         if tk == TypeKind.TY_GENERIC_INST:
-            return sema.get_generic_inst_base(resolved) == sema.syms.list or std_box_pointee_tid(resolved) != 0 or generic_inst_is_declared_struct(resolved)
+            return sema.std_generic_of(resolved) == StdGeneric.List or std_box_pointee_tid(resolved) != 0 or generic_inst_is_declared_struct(resolved)
         false
 
     // #3011 (§11.7, D96): a type with a key projection (`Key.key`) hashes and
@@ -11326,7 +11349,7 @@ impl CCodegen:
         if tk == TypeKind.TY_ARRAY:
             let n = sema.get_type_d1(resolved as TypeId)
             return f" for (int64_t __i = 0; __i < {n}; __i++) " ++ cc_lbrace() ++ key_hash_text(lv ++ "[__i]", sema.get_type_d0(resolved as TypeId), "st") ++ " " ++ cc_rbrace()
-        if tk == TypeKind.TY_GENERIC_INST and sema.get_generic_inst_base(resolved) == sema.syms.list:
+        if sema.std_generic_of(resolved) == StdGeneric.List:
             let elem = sema.get_generic_inst_arg(resolved, 0)
             let elem_c = c_type(elem, 0)
             let each = key_hash_text("((" ++ elem_c ++ "*)(" ++ lv ++ ").ptr)[__i]", elem, "st")
@@ -11353,7 +11376,7 @@ impl CCodegen:
                     out = out ++ key_hash_text(lv ++ payload_enum_field_path(resolved, vi, pi), sema.type_reflection_variant_payload_type_frozen(resolved, vi, pi), "st")
                 out = out ++ " break;"
             return out ++ " default: break; " ++ cc_rbrace()
-        if tk == TypeKind.TY_STRUCT and sema.distinct_type_names.contains(sema.get_type_d0(resolved as TypeId)):
+        if tk == TypeKind.TY_STRUCT and sema.type_is_distinct(resolved):
             return key_hash_text(lv, sema.type_extra[(sema.get_type_d1(resolved as TypeId) + 1)], "st")
         let names = glue_field_names(resolved)
         let tids = glue_field_tids(resolved)
@@ -11374,7 +11397,7 @@ impl CCodegen:
             let n = sema.get_type_d1(resolved as TypeId)
             let elem = sema.get_type_d0(resolved as TypeId)
             return f" for (int64_t __i = 0; __i < {n}; __i++) " ++ cc_lbrace() ++ " if (!" ++ key_eq_text(la ++ "[__i]", lb ++ "[__i]", elem) ++ ") return 0; " ++ cc_rbrace()
-        if tk == TypeKind.TY_GENERIC_INST and sema.get_generic_inst_base(resolved) == sema.syms.list:
+        if sema.std_generic_of(resolved) == StdGeneric.List:
             let elem = sema.get_generic_inst_arg(resolved, 0)
             let elem_c = c_type(elem, 0)
             let each = key_eq_text("((" ++ elem_c ++ "*)(" ++ la ++ ").ptr)[__i]", "((" ++ elem_c ++ "*)(" ++ lb ++ ").ptr)[__i]", elem)
@@ -11402,7 +11425,7 @@ impl CCodegen:
                     out = out ++ " if (!" ++ key_eq_text(la ++ path, lb ++ path, sema.type_reflection_variant_payload_type_frozen(resolved, vi, pi)) ++ ") return 0;"
                 out = out ++ " break;"
             return out ++ " default: break; " ++ cc_rbrace()
-        if tk == TypeKind.TY_STRUCT and sema.distinct_type_names.contains(sema.get_type_d0(resolved as TypeId)):
+        if tk == TypeKind.TY_STRUCT and sema.type_is_distinct(resolved):
             return " if (!" ++ key_eq_text(la, lb, sema.type_extra[(sema.get_type_d1(resolved as TypeId) + 1)]) ++ ") return 0;"
         let names = glue_field_names(resolved)
         let tids = glue_field_tids(resolved)

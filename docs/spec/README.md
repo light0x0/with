@@ -1,4 +1,4 @@
-# The With Programming Language — Specification v7.102
+# The With Programming Language — Specification v7.105
 
 **Author:** Eric Hartford
 **Status:** Reference specification for prototype implementation
@@ -6,11 +6,14 @@
 D22 ruling. This specification records its normative language, but cannot
 amend, narrow, or override it. Any D22 omission or conflict here is a
 specification defect to repair in favor of the ruling.
-**D22 implementation status (2026-07-23): A new decision has been made, but
-implementation is still in progress.** The D22 rules are normative now. The
-compiler, comptime evaluator, backends, standard library, diagnostics, and
-tests are NON-COMPLIANT wherever they do not yet implement them. Existing
-implementation behavior must not be treated as precedent against D22.
+**D22 implementation status: implemented (2026-10-18).** The D22 rules are
+normative, and the compiler conforms to them.
+
+**Changelog v7.105:** D278 (delegated under D237, 2026-12-10; Eric approved the direction the same day). §15.8: a regular expression matches characters, never bytes, because a `str` is UTF-8 (D274): `.` and a class match one whole character, `\w`, `\d`, `\s`, `\b` and case-insensitive matching follow Unicode with `(?a)` as the ASCII spelling, a match and the step past an empty match fall on character boundaries, and a start offset inside a character is a panic. The `u` flag is retired and refused, with a rewrite in `with fix-ceremony`. A match the engine abandons is a panic, never "no match". The paragraph no longer cites a document outside the specification.
+
+**Changelog v7.104:** Eric, 2026-12-10 (words approved the same day). §31.2: the section states the one subject the chapter specifies, C header imports; the table's four rows for subjects not yet specified (foreign ABI interfaces, inline assembly and hardware boundaries, migrated corpus functions, With code) leave the specification, as does the chapter's closing list of open items. The compiler refuses the retired `c contract` header, as it does `c facade`; the runtime's own contracts are spelled `contract`. A specification describes the language that exists.
+
+**Changelog v7.103:** Eric, 2026-12-09 (words blessed the same day). toolchain/package-management.md: `with get` checks the host for the components of a `<name>/system` requirement before a source build, and when one is missing stops and names them, the install command and the option that builds without each; `with get --install-system-packages` runs the install. Implemented.
 
 **Changelog v7.102:** D266 (Eric, 2026-12-03; extends D142, amends D168). §13.5, §9.6: implicit iteration applies to a method call on a sequence (`xs.map(f)` is `xs.iter().map(f)`), as it does to `for` and `|>`; the result is the iterator method's result with no implicit collection, own methods never fall back, and consuming/mutable traversal remain explicit. Implemented.
 
@@ -26,7 +29,7 @@ implementation behavior must not be treated as precedent against D22.
 
 **Changelog v7.96:** D240 (delegated, D237/D98; direction ruled in D235, 2026-11-26, #3120). §16.2b.5: a retained variadic case may name `&R`, a shared borrow of a pointer-wrapping contract resource (for example `case CURLOPT_HTTPHEADER: &HeaderList retains by param 0 until curl_easy_reset`); the call passes the borrowed resource's representation, two handles may share the same resource, and while held the borrowed resource cannot be dropped, moved, or passed to a consuming or non-`preserves` operation. Implemented.
 
-**Changelog v7.95:** D238 / Law 13 (Eric, 2026-11-26, #2519). §29.13: line width is not enforced by the compiler; `with fmt` defaults to 100 columns and is configurable (`--max-width N` and `[fmt] max_width` in `with.toml`, CLI overriding `with.toml`); a comment-free block body holding a single plain expression folds onto the header line when the folded line fits within the configured width, and an over-width inline single-expression body unfolds into a multi-line body (preserving any trailing comment and staying idempotent). Proposal `docs/proposals/with-fmt.md` and D235 note revised to follow Law 13. Implemented.
+**Changelog v7.95:** D238 / Law 13 (Eric, 2026-11-26, #2519). §29.13: line width is not enforced by the compiler; `with fmt` defaults to 100 columns and is configurable (`--max-width N` and `[fmt] max_width` in `with.toml`, CLI overriding `with.toml`); a comment-free block body holding a single plain expression folds onto the header line when the folded line fits within the configured width, and an over-width inline single-expression body unfolds into a multi-line body (preserving any trailing comment and staying idempotent). The formatter's specification and the D235 note revised to follow Law 13. Implemented.
 
 **Changelog v7.94:** D239 (delegated, D237/D98; 2026-11-26, #3629). §29.11: a reserved word may name a record field (`type: T`, `Ev { type: 3 }`, `Ev { type: t }`, `e.type`, `offsetof[Ev](type)`), with `:` deciding in declarations, literals and patterns and member position deciding after `.` and in `offsetof`; imported C fields keep their C names without a trailing underscore. Implemented.
 
@@ -245,7 +248,7 @@ written more than once under distinct `rename`s.
 are compile-time constants of `OsKind` and `ArchKind`; a per-target value
 is an exhaustive `comptime match`; a branch not taken is parsed and not
 compiled; `with check --target <t>` checks a program as target `t`
-compiles it. The implementation is NON-COMPLIANT until it catches up.
+compiles it.
 **Changelog v7.20:** what a literal already says, 2026-10-04 (D88, D89).
 §4.2.1: a `const` without a type whose initializer is unsuffixed numeric
 literals has no numeric type of its own; each use is typed as the
@@ -292,7 +295,7 @@ compare.
 **Changelog v7.13:** a bundle's `pub` function declares the exported
 globals it writes with a trailing `writes` clause; absent means none,
 verified by the bundle build; a superset warns; transitivity is checked
-from interfaces (toolchain/wo_bundles.md, grammar `WRITES_CLAUSE`, D79;
+from interfaces (../toolchain/wo_bundles.md, grammar `WRITES_CLAUSE`, D79;
 refines D39; #1827).
 **Changelog v7.12:** the unsafe callable type is spelled `unsafe fn(A) -> R` /
 `unsafe extern "C" fn(A) -> R`; it never coerces to the safe type of the same
@@ -417,7 +420,7 @@ including `defer`, `errdefer`, `comptime`, and `unsafe`. `if`, `else if`,
 and `else` use those same body forms; every arm requires `:` or `{`.
 `else if` is a two-token keyword pair parsed as a chain continuation.
 **Changelog v6.7:** Reorganized — extracted test cases to `test/spec/`,
-roadmap to `docs/proposals/roadmap.md`, and stdlib API tables to
+the roadmap out of the specification, and stdlib API tables to
 `docs/libstd-spec.md`. Added grammar appendix (§30). Added labels on
 arbitrary statements and `goto` (§13.5a, §13.5b).
 **Positioning:** Systems programming that feels like a modern language.
@@ -494,8 +497,8 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
   - [§7.5 Dispatch Rule](007_with-scoped-access.md#75-dispatch-rule)
   - [§7.6 `with` as Expression](007_with-scoped-access.md#76-with-as-expression)
   - [§7.7 Control Flow Inside `with` Blocks](007_with-scoped-access.md#77-control-flow-inside-with-blocks)
-  - [§7.8 `with` Frequency](guide/with-frequency.md)
-  - [§7.9 `with` Idioms and Rules](guide/with-idioms-and-rules.md)
+  - [§7.8 `with` Frequency](007_with-scoped-access.md#78-with-frequency)
+  - [§7.9 `with` Idioms and Rules](007_with-scoped-access.md#79-with-idioms-and-rules)
 - [§8. Memory Management](008_memory.md)
   - [§8.1 No Garbage Collector](008_memory.md#81-no-garbage-collector)
   - [§8.2 No Transparent Reference Counting](008_memory.md#82-no-transparent-reference-counting)
@@ -529,6 +532,7 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
   - [§11.1 Definition and Implementation](011_traits.md#111-definition-and-implementation)
   - [§11.2 Generic Bounds](011_traits.md#112-generic-bounds)
   - [§11.2a `where` Clauses](011_traits.md#112a-where-clauses)
+  - [§11.2b Explicit Type Arguments at Calls and Bare-Constructor Completion](011_traits.md#112b-explicit-type-arguments-at-calls-and-bare-constructor-completion)
   - [§11.3 Static Dispatch by Default](011_traits.md#113-static-dispatch-by-default)
   - [§11.4 Coherence (Orphan Rules)](011_traits.md#114-coherence-orphan-rules)
   - [§11.5 Async Methods in Traits](011_traits.md#115-async-methods-in-traits)
@@ -544,7 +548,9 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
 - [§13. Iteration and Collection Operations](013_iteration.md)
   - [§13.1 Iterators Over Borrowed Data Are Ephemeral](013_iteration.md#131-iterators-over-borrowed-data-are-ephemeral)
   - [§13.2 The Iterator Trait](013_iteration.md#132-the-iterator-trait)
-  - [§13.3 Collection Operations (Standard Library)](stdlib/collection-operations.md)
+  - [§13.2a The `IntoIter` Trait](013_iteration.md#132a-the-intoiter-trait)
+  - [§13.2b `FromIter[T]` and `collect`](013_iteration.md#132b-fromitert-and-collect)
+  - [§13.3 Collection Operations (Standard Library)](013_iteration.md#133-collection-operations-standard-library)
   - [§13.4 Generators (`yield`)](013_iteration.md#134-generators-yield)
   - [§13.5 For-In Loops](013_iteration.md#135-for-in-loops)
   - [§13.5a Labels, Labeled Break, and Continue](013_iteration.md#135a-labels-labeled-break-and-continue)
@@ -565,25 +571,25 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
   - [§14.9 Structured Concurrency](014_concurrency.md#149-structured-concurrency)
   - [§14.10 Select Await](014_concurrency.md#1410-select-await)
   - [§14.11 Concurrent Await](014_concurrency.md#1411-concurrent-await)
-  - [§14.12 Why Fibers, Not State Machines?](implementation/why-fibers.md)
+  - [§14.12 Why Fibers, Not State Machines?](014_concurrency.md#1412-why-fibers-not-state-machines)
   - [§14.13 Interaction with Ownership](014_concurrency.md#1413-interaction-with-ownership)
   - [§14.14 OS Threads (Always Available)](014_concurrency.md#1414-os-threads-always-available)
-  - [§14.15 Channels](stdlib/channels.md)
-  - [§14.16 Send, Sync, and ScopedSend](stdlib/send-sync-scopedsend.md)
-  - [§14.17 Synchronization Primitives](stdlib/synchronization-primitives.md)
-  - [§14.18 The Fiber Runtime](implementation/fiber-runtime.md)
-  - [§14.19 Fiber Stack Management](implementation/fiber-stack-management.md)
+  - [§14.15 Channels](014_concurrency.md#1415-channels)
+  - [§14.16 Send, Sync, and ScopedSend](014_concurrency.md#1416-send-sync-and-scopedsend)
+  - [§14.17 Synchronization Primitives](014_concurrency.md#1417-synchronization-primitives)
+  - [§14.18 The Fiber Runtime](014_concurrency.md#1418-the-fiber-runtime)
+  - [§14.19 Fiber Stack Management](014_concurrency.md#1419-fiber-stack-management)
   - [§14.20 Generators vs. Async: A Clarification](014_concurrency.md#1420-generators-vs-async-a-clarification)
-  - [§14.21 Real-World Example](guide/real-world-example.md)
+  - [§14.21 Real-World Example](014_concurrency.md#1421-real-world-example)
   - [§14.22 Task Ephemerality and Send](014_concurrency.md#1422-task-ephemerality-and-send)
 - [§15. Strings](015_strings.md)
   - [§15.1 String Types](015_strings.md#151-string-types)
-  - [§15.2 Conversions](stdlib/string-conversions.md)
+  - [§15.2 Conversions](015_strings.md#152-conversions)
   - [§15.3 String Literals](015_strings.md#153-string-literals)
   - [§15.4 Formatted String Interpolation (F-Strings)](015_strings.md#154-formatted-string-interpolation-f-strings)
   - [§15.5 Values from Text](015_strings.md#155-values-from-text)
-  - [§15.7 Output Functions](stdlib/output-functions.md)
-  - [§15.8 Regular Expressions](stdlib/regular-expressions.md)
+  - [§15.7 Output Functions](015_strings.md#157-output-functions)
+  - [§15.8 Regular Expressions](015_strings.md#158-regular-expressions)
 - [§16. FFI and C Interoperability](016_ffi.md)
   - [§16.1 `c_import`: Automatic C Header Import](016_ffi.md#161-c_import-automatic-c-header-import)
   - [§16.2 Macro Handling](016_ffi.md#162-macro-handling)
@@ -593,10 +599,10 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
   - [§16.3b External Variables](016_ffi.md#163b-external-variables)
   - [§16.3c Contract-Driven Coercion at `c_import` Boundaries](016_ffi.md#163c-contract-driven-coercion-at-c_import-boundaries)
   - [§16.3d `@[effect]` — Declared Effect Contracts](016_ffi.md#163d-effect--declared-effect-contracts)
-  - [§16.3e ABI Boundary Signatures Are C-Representable](abi/abi-boundary-signatures.md)
-  - [§16.4 Layout Control](abi/layout-control.md)
-  - [§16.5 Exporting to C](abi/exporting-to-c.md)
-  - [§16.6 Function Pointers](abi/function-pointers.md)
+  - [§16.3e ABI Boundary Signatures Are C-Representable](016_ffi.md#163e-abi-boundary-signatures-are-c-representable)
+  - [§16.4 Layout Control](016_ffi.md#164-layout-control)
+  - [§16.5 Exporting to C](016_ffi.md#165-exporting-to-c)
+  - [§16.6 Function Pointers](016_ffi.md#166-function-pointers)
   - [§16.7 Callback Pattern](016_ffi.md#167-callback-pattern)
   - [§16.8 Link Directives](016_ffi.md#168-link-directives)
   - [§16.9 Opaque Types](016_ffi.md#169-opaque-types)
@@ -621,15 +627,14 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
   - [§18.2 Imports](018_modules.md#182-imports)
   - [§18.3 Visibility](018_modules.md#183-visibility)
   - [§18.4 Packages](018_modules.md#184-packages)
-  - [§18.5 Toolchain](toolchain/toolchain.md)
-  - [§18.5a Project Builds](toolchain/project-builds.md)
-  - [§18.5b CLI One-Liners](toolchain/cli-one-liners.md)
-  - [§18.5c Bundles and interfaces](toolchain/bundles-and-interfaces.md)
-  - [§18.5d Acceptance scenarios](toolchain/acceptance-scenarios.md)
-  - [§18.5e Battery time](toolchain/battery-time.md)
-  - [§18.6 Standard Library Design](stdlib/standard-library-design.md)
+  - [§18.5 Toolchain](../toolchain/toolchain.md)
+  - [§18.5a Project Builds](../toolchain/project-builds.md)
+  - [§18.5b CLI One-Liners](018_modules.md#185b-cli-one-liners)
+  - [§18.5c Bundles and interfaces](../toolchain/bundles-and-interfaces.md)
+  - [§18.5d Acceptance scenarios](../toolchain/acceptance-scenarios.md)
+  - [§18.6 Standard Library Design](../stdlib/standard-library-design.md)
   - [§18.7 Freestanding Mode (`no_std`)](018_modules.md#187-freestanding-mode-no_std)
-  - [§18.8 Package Management](toolchain/package-management.md)
+  - [§18.8 Package Management](../toolchain/package-management.md)
 - [§19. Safety Boundaries](019_safety.md)
   - [§19.1 Safe by Default](019_safety.md#191-safe-by-default)
   - [§19.2 `unsafe` Required For](019_safety.md#192-unsafe-required-for)
@@ -637,13 +642,13 @@ arbitrary statements and `goto` (§13.5a, §13.5b).
   - [§19.3 `unsafe` Constraints Across Suspension Points](019_safety.md#193-unsafe-constraints-across-suspension-points)
   - [§19.4 Unnecessary `unsafe` is a Compile Error](019_safety.md#194-unnecessary-unsafe-is-a-compile-error)
 - [§20. Performance Guarantees](020_performance.md)
-- [§20b. Denied Patterns (Compile Errors)](toolchain/denied-patterns.md)
-  - [§20b.1 `.await` Inside `@[no_await_guard]` Guard](toolchain/denied-patterns.md#20b1-await-inside-no_await_guard-guard)
-  - [§20b.2 Task Disposition](toolchain/denied-patterns.md#20b2-task-disposition)
-  - [§20b.3 Unnecessary `unsafe` Block](toolchain/denied-patterns.md#20b3-unnecessary-unsafe-block)
-  - [§20b.4 Implicit Numeric Narrowing](toolchain/denied-patterns.md#20b4-implicit-numeric-narrowing)
-  - [§20b.5 Unreachable Code](toolchain/denied-patterns.md#20b5-unreachable-code)
-  - [§20b.6 Pointer Compared to Array](toolchain/denied-patterns.md#20b6-pointer-compared-to-array)
+- [§20b. Denied Patterns (Compile Errors)](020b_denied-patterns.md)
+  - [§20b.1 `.await` Inside `@[no_await_guard]` Guard](020b_denied-patterns.md#20b1-await-inside-no_await_guard-guard)
+  - [§20b.2 Task Disposition](020b_denied-patterns.md#20b2-task-disposition)
+  - [§20b.3 Unnecessary `unsafe` Block](020b_denied-patterns.md#20b3-unnecessary-unsafe-block)
+  - [§20b.4 Implicit Numeric Narrowing](020b_denied-patterns.md#20b4-implicit-numeric-narrowing)
+  - [§20b.5 Unreachable Code](020b_denied-patterns.md#20b5-unreachable-code)
+  - [§20b.6 Pointer Compared to Array](020b_denied-patterns.md#20b6-pointer-compared-to-array)
 ### Part II — Normative Rules
 
 These sections define **what** the compiler must enforce. Implementation
@@ -670,10 +675,6 @@ the companion document: *Implementation Notes*.
 
 ---
 
-- [§25. Test Cases](guide/test-cases.md)
-- [§26. Phased Implementation](implementation/phased-implementation.md)
-- [§27. Known Limitations and Trade-Offs (v1.0)](guide/known-limitations.md)
-- [§28. Future Work](guide/future-work.md)
 - [§29. Additional Lexical and Binding Rules (Wave Language Rules)](029_lexical-and-binding-rules.md)
   - [§29.1 Numeric separators](029_lexical-and-binding-rules.md#291-numeric-separators)
   - [§29.2 Trailing commas](029_lexical-and-binding-rules.md#292-trailing-commas)

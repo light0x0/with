@@ -2,12 +2,15 @@
 // semantic source of truth behind `with analyze`; standalone repository tools
 // should call this surface rather than reconstruct compiler facts from text.
 
+use compiler.foundation.Ids.NodeId
+use compiler.foundation.Ids.Symbol
 use AnalysisTypes
 use AnalysisContract
 use AnalysisResolution
 use Ast
 use Span
 use compiler.foundation.Ids.FileId
+use compiler.foundation.Ids.TypeId
 use Diagnostic
 use InternPool
 use Mir
@@ -33,18 +36,18 @@ type CompilerAnalysisResult {
 // fact was quadratic: `analyze src/main.with facts` (pub-lint-check) ran for
 // minutes. The same buffer compares by pointer, so the check costs nothing.
 var g_analysis_line_text: str = ""
-var g_analysis_line_starts: List[i32] = [0]
+var g_analysis_line_starts: List[isize] = [0]
 
 // The line holding `offset` (an index into the line starts), the offset
 // clamped to the text: an end offset sits one past the last byte (#1014).
 fn analysis_line_slot(source: &str, offset: i32) -> isize:
     if source != g_analysis_line_text:
         g_analysis_line_text = source
-        let starts: List[i32] = [0]
+        let starts: List[isize] = [0]
         for i in 0..source.len():
-            if source[i] == '\n': starts.push(i as i32 + 1)
+            if source[i] == '\n': starts.push(i + 1)
         g_analysis_line_starts = starts
-    let at = if offset < 0: 0 else if offset < source.len() as i32: offset else: source.len() as i32
+    let at: isize = if offset < 0: 0 else if offset < source.len(): offset else: source.len()
     var lo: isize = 0
     var hi = g_analysis_line_starts.len()
     while lo < hi:
@@ -54,7 +57,7 @@ fn analysis_line_slot(source: &str, offset: i32) -> isize:
 
 fn analysis_line_for_offset(source: &str, offset: i32): (analysis_line_slot(source, offset) + 1) as i32
 
-fn analysis_column_for_offset(source: &str, offset: i32) -> i32: offset - g_analysis_line_starts[analysis_line_slot(source, offset)] + 1
+fn analysis_column_for_offset(source: &str, offset: i32) -> i32: (offset - g_analysis_line_starts[analysis_line_slot(source, offset)] + 1) as i32
 
 fn analysis_with_node_location(fact: AnalysisFact, sema: &Sema, node: i32, source_path: &str, source_text: &str) -> AnalysisFact:
     let located = fact
@@ -62,9 +65,9 @@ fn analysis_with_node_location(fact: AnalysisFact, sema: &Sema, node: i32, sourc
     located.path = with_str_clone_ref(source_path)
     if node <= 0 or node >= sema.ast.node_count():
         return located
-    let start = sema.ast.get_start(node)
+    let start = sema.ast.get_start(node as NodeId)
     located.start = start
-    located.end = sema.ast.get_end(node)
+    located.end = sema.ast.get_end(node as NodeId)
     located.line = analysis_line_for_offset(source_text, start)
     located.column = analysis_column_for_offset(source_text, start)
     located
@@ -107,6 +110,26 @@ fn analysis_param_class(sema: &Sema, sig: isize, param: i32) -> str:
         return "share-place"
     "owned"
 
+type AnalysisReceiverInfo {
+    mode: ReceiverMode,
+    receiver_type: i32,
+    synthetic_receiver: bool,
+    explicit_receiver: bool,
+}
+
+fn analysis_receiver_info(sema: &Sema, param_start: i32, param_count: i32) -> AnalysisReceiverInfo:
+    let mode = sema.receiver_mode_from_param(param_start, param_count)
+    let has_recv = mode != ReceiverMode.None and param_count > 0
+    let receiver_type = if has_recv: sema.ast.fn_param_type(param_start, 0) else: 0
+    let receiver_flags = if has_recv: sema.ast.fn_param_flags(param_start, 0) else: 0
+    let synthetic_receiver = fn_param_is_synth_receiver(receiver_flags) != 0
+    AnalysisReceiverInfo {
+        mode,
+        receiver_type,
+        synthetic_receiver,
+        explicit_receiver: mode != ReceiverMode.None and not synthetic_receiver,
+    }
+
 fn analysis_collect_declarations(mut report: AnalysisReport, sema: &Sema, source_path: &str, source_text: &str):
     for di in 0..sema.ast.decl_count():
         let node = sema.ast.get_decl(di)
@@ -121,11 +144,11 @@ fn analysis_collect_declarations(mut report: AnalysisReport, sema: &Sema, source
         let param_start = sema.ast.fn_meta_param_start(meta)
         let param_count = sema.ast.fn_meta_param_count(meta)
         let type_params = sema.ast.fn_meta_tp_count(meta)
-        let mode = sema.receiver_mode_from_param(param_start, param_count)
-        let receiver_type = if mode != ReceiverMode.None and param_count > 0: sema.ast.fn_param_type(param_start, 0) else: 0
-        let receiver_flags = if mode != ReceiverMode.None and param_count > 0: sema.ast.fn_param_flags(param_start, 0) else: 0
-        let synthetic_receiver = fn_param_is_synth_receiver(receiver_flags) != 0
-        let explicit_receiver = mode != ReceiverMode.None and not synthetic_receiver
+        let recv = analysis_receiver_info(sema, param_start, param_count)
+        let mode = recv.mode
+        let receiver_type = recv.receiver_type
+        let synthetic_receiver = recv.synthetic_receiver
+        let explicit_receiver = recv.explicit_receiver
         let in_impl = sema.method_decl_impl_nodes.contains(di)
         let trait_impl = in_impl and sema.method_decl_origins.contains(di) and sema.method_decl_origins.get(di).unwrap() == 1
         let parsed_name = sema.extract_decl_name_after(node, "fn")
@@ -178,6 +201,12 @@ fn analysis_extension_registration_index(sema: &Sema, owner: i32, method: i32, f
         if sig >= 0 and sema.extension_method_sig_idxs[i] != sig:
             continue
         return i as i32
+    let te_count = sema.trait_ext_fn_syms.len()
+    for ti in 0..te_count:
+        if ti >= sema.trait_ext_method_syms.len():
+            return -1
+        if sema.trait_ext_method_syms[ti] == method and sema.trait_ext_fn_syms[ti] == fn_sym:
+            return (count + ti) as i32
     -1
 
 // Canonical declaration -> semantic method identity -> registry provenance.
@@ -197,7 +226,7 @@ fn analysis_collect_method_registrations(mut report: AnalysisReport, sema: &Sema
         let effective = sema.fn_decl_semantic_symbol_at(node, parsed, di)
         let sig = sema.get_sig(effective)
         let impl_node = sema.impl_node_for_method_decl(node)
-        let trait_impl = impl_node != 0 and sema.ast.get_data2(impl_node) != 0
+        let trait_impl = impl_node != 0 and sema.ast.get_data2(impl_node as NodeId) != 0
         let extension = sema.method_decl_is_extension(node) != 0
         let generic = sema.generic_fn_nodes.contains(effective)
         // The registries key a method by its owner's declaration key: the
@@ -234,7 +263,7 @@ fn analysis_collect_method_registrations(mut report: AnalysisReport, sema: &Sema
         var fact = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.MethodRegistration)
         fact.id = di
         fact.parent = sig
-        fact.node = node
+        fact.node = node as i32
         fact.symbol = effective
         fact.owner = owner
         fact.index = method
@@ -272,19 +301,19 @@ fn analysis_collect_trait_declarations(mut report: AnalysisReport, sema: &Sema, 
             let param_count = sema.ast.get_extra(pos + TRAIT_METHOD_PARAM_COUNT)
             let method_start = sema.ast.get_extra(pos + TRAIT_METHOD_SOURCE_START)
             let method_end = sema.ast.get_extra(pos + TRAIT_METHOD_SOURCE_END)
-            let mode = sema.receiver_mode_from_param(param_start, param_count)
-            let receiver_type = if mode != ReceiverMode.None and param_count > 0: sema.ast.fn_param_type(param_start, 0) else: 0
-            let receiver_flags = if mode != ReceiverMode.None and param_count > 0: sema.ast.fn_param_flags(param_start, 0) else: 0
-            let synthetic_receiver = fn_param_is_synth_receiver(receiver_flags) != 0
-            let explicit_receiver = mode != ReceiverMode.None and not synthetic_receiver
+            let recv = analysis_receiver_info(sema, param_start, param_count)
+            let mode = recv.mode
+            let receiver_type = recv.receiver_type
+            let synthetic_receiver = recv.synthetic_receiver
+            let explicit_receiver = recv.explicit_receiver
             var effects: i32 = 0
             if mode == ReceiverMode.Read: effects = EFF_READ
             else if mode == ReceiverMode.Mut: effects = EFF_READ | EFF_WRITE
             else if mode == ReceiverMode.Move: effects = EFF_READ | EFF_CONSUME
             let fact = AnalysisFact.new(AnalysisStage.Ast, AnalysisFactKind.Declaration)
             fact.id = pos
-            fact.parent = trait_node
-            fact.node = trait_node
+            fact.parent = trait_node as i32
+            fact.node = trait_node as i32
             fact.symbol = method_sym
             fact.owner = trait_sym
             fact.index = param_count
@@ -307,6 +336,10 @@ fn analysis_collect_trait_declarations(mut report: AnalysisReport, sema: &Sema, 
             pos = pos + TRAIT_METHOD_STRIDE
 
 fn analysis_collect_types(mut report: AnalysisReport, sema: &Sema):
+    let decl_by_tid: HashMap[i32, i32, Minted] = [:]
+    for (decl_node_k, decl_tid_v) in sema.type_decl_tids:
+        if decl_tid_v != 0 and not decl_by_tid.contains(decl_tid_v):
+            decl_by_tid.insert(decl_tid_v, decl_node_k)
     let type_count = sema.type_kinds.len()
     for tid in 0..type_count:
         let kind = sema.get_type_kind(tid as TypeId)
@@ -320,16 +353,15 @@ fn analysis_collect_types(mut report: AnalysisReport, sema: &Sema):
         fact.symbol = if kind == TypeKind.TY_STRUCT or kind == TypeKind.TY_ENUM or kind == TypeKind.TY_ALIAS: d0 else: 0
         fact.name = with_str_clone_ref(type_name)
         fact.detail = f"kind={kind} d0={d0} d1={d1} d2={d2}"
-        // #2211: a declared type names its declaration node, module and start
-        // byte, as a function declaration fact does, so a tool can find the
-        // declaration (pub_lint reads its `pub`).
-        if fact.symbol != 0 and sema.type_decl_nodes.contains(fact.symbol):
-            let decl_node: i32 = sema.type_decl_nodes.get(fact.symbol).unwrap()
+        // #2211 / #751: a declared type names its declaration node by tid
+        // identity (including aliases via type_decl_tids), never by short name.
+        let decl_node = sema.type_decl_nodes_by_tid.get(tid as i32) ?? (decl_by_tid.get(tid as i32) ?? 0)
+        if decl_node != 0:
             fact.node = decl_node
-            fact.start = sema.ast.get_start(decl_node)
-            fact.end = sema.ast.get_end(decl_node)
+            fact.start = sema.ast.get_start(decl_node as NodeId)
+            fact.end = sema.ast.get_end(decl_node as NodeId)
             if sema.decl_visibility_node_index.contains(decl_node):
-                let record: i32 = sema.decl_visibility_node_index.get(decl_node).unwrap()
+                let record = sema.decl_visibility_node_index.get(decl_node).unwrap()
                 fact.path = with_str_clone_ref(sema.decl_visibility_paths[record])
         report.add(fact)
 
@@ -360,7 +392,7 @@ fn analysis_collect_types(mut report: AnalysisReport, sema: &Sema):
             report.add(field)
 
 fn analysis_closure_details(sema: &Sema, node: i32) -> str:
-    if sema.ast.kind(node) != NodeKind.NK_CLOSURE:
+    if sema.ast.kind(node as NodeId) != NodeKind.NK_CLOSURE:
         return ""
     var out = f" closure move={sema.ast.is_move_closure(node as NodeId)} non-escaping={sema.ast.is_non_escaping_closure(node as NodeId)}"
     for ci in 0..sema.closure_capture_summary_count(node):
@@ -385,11 +417,11 @@ fn analysis_collect_expressions(mut report: AnalysisReport, sema: &Sema):
         let tid = sema.typed_expr_types.get(node).unwrap()
         let fact = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.Expression)
         fact.id = node
-        fact.node = node
-        fact.index = sema.ast.kind(node)
+        fact.node = node as i32
+        fact.index = sema.ast.kind(node as NodeId)
         fact.type_id = tid
         fact.name = f"node:{node}"
-        fact.detail = f"node-kind={fact.index} type-name={sema.type_name(tid)} start={sema.ast.get_start(node)} end={sema.ast.get_end(node)}"
+        fact.detail = f"node-kind={fact.index} type-name={sema.type_name(tid)} start={sema.ast.get_start(node as NodeId)} end={sema.ast.get_end(node as NodeId)}"
         fact.detail = fact.detail ++ analysis_closure_details(sema, node)
         report.add(fact)
 
@@ -430,72 +462,54 @@ fn analysis_ast_node_kind_name(kind: i32) -> str:
     if kind == NodeKind.NK_RETURN: return "return"
     f"node-kind-{kind}"
 
-fn analysis_ast_child_count(sema: &Sema, node: i32) -> i32:
-    let kind = sema.ast.kind(node)
-    if kind == NodeKind.NK_FIELD_ACCESS or kind == NodeKind.NK_GROUPED or kind == NodeKind.NK_TYPE_REF or kind == NodeKind.NK_TYPE_PTR or kind == NodeKind.NK_TYPE_TYPEOF:
-        return 1
-    if kind == NodeKind.NK_COMPUTED_FIELD_ACCESS or kind == NodeKind.NK_BINARY or kind == NodeKind.NK_ASSIGN or kind == NodeKind.NK_CAST:
-        return 2
-    if kind == NodeKind.NK_UNARY:
-        return 1
-    if kind == NodeKind.NK_INDEX:
-        return if sema.ast.get_data2(node) != 0: 3 else: 2
-    if kind == NodeKind.NK_CALL:
-        return 1 + sema.ast.get_data2(node)
-    0
+type AnalysisAstChild { node: i32, role: str }
 
-fn analysis_ast_child(sema: &Sema, node: i32, child_index: i32) -> i32:
-    let kind = sema.ast.kind(node)
-    if kind == NodeKind.NK_FIELD_ACCESS or kind == NodeKind.NK_GROUPED or kind == NodeKind.NK_TYPE_REF or kind == NodeKind.NK_TYPE_PTR or kind == NodeKind.NK_TYPE_TYPEOF:
-        return sema.ast.get_data0(node)
-    if kind == NodeKind.NK_COMPUTED_FIELD_ACCESS or kind == NodeKind.NK_ASSIGN or kind == NodeKind.NK_CAST:
-        return if child_index == 0: sema.ast.get_data0(node) else: sema.ast.get_data1(node)
-    if kind == NodeKind.NK_BINARY:
-        return if child_index == 0: sema.ast.get_data1(node) else: sema.ast.get_data2(node)
-    if kind == NodeKind.NK_UNARY:
-        return sema.ast.get_data1(node)
-    if kind == NodeKind.NK_INDEX:
-        if child_index == 0: return sema.ast.get_data0(node)
-        if child_index == 1: return sema.ast.get_data1(node)
-        return sema.ast.get_data2(node)
-    if kind == NodeKind.NK_CALL:
-        if child_index == 0:
-            return sema.ast.get_data0(node)
-        let extra = sema.ast.get_data1(node) + child_index - 1
-        if extra >= 0 and extra < sema.ast.extra_len():
-            return sema.ast.get_extra(extra)
-    0
-
-fn analysis_ast_child_role(sema: &Sema, node: i32, child_index: i32) -> str:
-    let kind = sema.ast.kind(node)
-    if kind == NodeKind.NK_FIELD_ACCESS: return "base"
-    if kind == NodeKind.NK_COMPUTED_FIELD_ACCESS: return if child_index == 0: "base" else: "field"
-    if kind == NodeKind.NK_CALL: return if child_index == 0: "callee" else: f"arg[{child_index - 1}]"
-    if kind == NodeKind.NK_BINARY: return if child_index == 0: "lhs" else: "rhs"
-    if kind == NodeKind.NK_UNARY: return "operand"
-    if kind == NodeKind.NK_ASSIGN: return if child_index == 0: "target" else: "value"
-    if kind == NodeKind.NK_INDEX: return if child_index == 0: "base" else if child_index == 1: "index[0]" else: "index[1]"
-    if kind == NodeKind.NK_CAST: return if child_index == 0: "value" else: "target-type"
-    if kind == NodeKind.NK_GROUPED: return "inner"
-    if kind == NodeKind.NK_TYPE_REF or kind == NodeKind.NK_TYPE_PTR: return "pointee"
-    if kind == NodeKind.NK_TYPE_TYPEOF: return "expression"
-    f"child[{child_index}]"
+fn analysis_ast_children(sema: &Sema, node: i32) -> List[AnalysisAstChild]:
+    let out = []
+    let nid = node as NodeId
+    let kind = sema.ast.kind(nid)
+    let d0 = sema.ast.get_data0(nid)
+    let d1 = sema.ast.get_data1(nid)
+    let d2 = sema.ast.get_data2(nid)
+    if kind == NodeKind.NK_FIELD_ACCESS: out.push(AnalysisAstChild { node: d0, role: "base" })
+    else if kind == NodeKind.NK_GROUPED: out.push(AnalysisAstChild { node: d0, role: "inner" })
+    else if kind == NodeKind.NK_TYPE_REF or kind == NodeKind.NK_TYPE_PTR: out.push(AnalysisAstChild { node: d0, role: "pointee" })
+    else if kind == NodeKind.NK_TYPE_TYPEOF: out.push(AnalysisAstChild { node: d0, role: "expression" })
+    else if kind == NodeKind.NK_UNARY: out.push(AnalysisAstChild { node: d1, role: "operand" })
+    else if kind == NodeKind.NK_COMPUTED_FIELD_ACCESS:
+        out.push(AnalysisAstChild { node: d0, role: "base" })
+        out.push(AnalysisAstChild { node: d1, role: "field" })
+    else if kind == NodeKind.NK_ASSIGN:
+        out.push(AnalysisAstChild { node: d0, role: "target" })
+        out.push(AnalysisAstChild { node: d1, role: "value" })
+    else if kind == NodeKind.NK_CAST:
+        out.push(AnalysisAstChild { node: d0, role: "value" })
+        out.push(AnalysisAstChild { node: d1, role: "target-type" })
+    else if kind == NodeKind.NK_BINARY:
+        out.push(AnalysisAstChild { node: d1, role: "lhs" })
+        out.push(AnalysisAstChild { node: d2, role: "rhs" })
+    else if kind == NodeKind.NK_INDEX:
+        out.push(AnalysisAstChild { node: d0, role: "base" })
+        out.push(AnalysisAstChild { node: d1, role: "index[0]" })
+        if d2 != 0: out.push(AnalysisAstChild { node: d2, role: "index[1]" })
+    else if kind == NodeKind.NK_CALL:
+        out.push(AnalysisAstChild { node: d0, role: "callee" })
+        for ai in 0..d2:
+            let extra = d1 + ai
+            let arg = if extra >= 0 and extra < sema.ast.extra_len(): sema.ast.get_extra(extra) else: 0
+            out.push(AnalysisAstChild { node: arg, role: f"arg[{ai}]" })
+    out
 
 fn analysis_node_subject(sema: &Sema, node: i32, fallback_path: &str, fallback_source: &str):
-    let result: List[str] = []
-    var path = fallback_path
-    var source = with_str_clone_ref(fallback_source)
+    let result = []
     // The parser owns a node's source identity. A diagnostic may itself
     // have the wrong primary file; it cannot redefine the node's source.
     let file = sema.ast.file(node as NodeId)
     let exact_source = sema.source_text_for_file_id(file)
-    if exact_source.len() > 0:
-        source = exact_source
-    for si in 0..sema.source_text_file_ids.len():
-        if sema.source_text_file_ids[si] == file:
-            path = sema.source_text_names[si]
-            break
-    result.push(with_str_clone_ref(path))
+    let source = if exact_source.len() > 0: exact_source else: with_str_clone_ref(fallback_source)
+    let exact_name = sema.source_name_for_file_id(file)
+    let path = if exact_name.len() > 0: exact_name else: with_str_clone_ref(fallback_path)
+    result.push(path)
     result.push(source)
     result
 
@@ -503,10 +517,10 @@ fn analysis_collect_ast_node_tree(mut report: AnalysisReport, sema: &Sema, node:
     if node <= 0 or node >= sema.ast.node_count():
         report.fail(f"AST node {node} is outside 1..{sema.ast.node_count() - 1}")
         return
-    let kind = sema.ast.kind(node)
-    let d0 = sema.ast.get_data0(node)
-    let d1 = sema.ast.get_data1(node)
-    let d2 = sema.ast.get_data2(node)
+    let kind = sema.ast.kind(node as NodeId)
+    let d0 = sema.ast.get_data0(node as NodeId)
+    let d1 = sema.ast.get_data1(node as NodeId)
+    let d2 = sema.ast.get_data2(node as NodeId)
     let typed = sema.typed_expr_types.get(node)
     let resolved = sema.comp_resolved.get(node)
     var symbol: i32 = 0
@@ -530,24 +544,24 @@ fn analysis_collect_ast_node_tree(mut report: AnalysisReport, sema: &Sema, node:
     fact.name = f"node:{node}"
     let symbol_name = if symbol != 0: with_str_clone_ref(sema.pool_resolve(symbol)) else: ""
     let type_name = if typed.is_some(): sema.type_name(typed.unwrap()) else: "<untyped>"
-    fact.detail = f"role={role} kind={analysis_ast_node_kind_name(kind)} raw=[{d0},{d1},{d2}] type={type_name} resolved={if resolved.is_some(): resolved.unwrap() else: 0} symbol={symbol_name} start={sema.ast.get_start(node)} end={sema.ast.get_end(node)}"
+    fact.detail = f"role={role} kind={analysis_ast_node_kind_name(kind)} raw=[{d0},{d1},{d2}] type={type_name} resolved={if resolved.is_some(): resolved.unwrap() else: 0} symbol={symbol_name} start={sema.ast.get_start(node as NodeId)} end={sema.ast.get_end(node as NodeId)}"
     fact.detail = fact.detail ++ analysis_closure_details(sema, node)
     fact = analysis_with_node_location(fact, sema, node, path, source)
     report.add(fact)
     if depth <= 0:
         return
-    for ci in 0..analysis_ast_child_count(sema, node):
-        let child = analysis_ast_child(sema, node, ci)
-        if child <= 0 or child >= sema.ast.node_count():
+    let children = analysis_ast_children(sema, node)
+    for (ci, item) in children.enumerate():
+        if item.node <= 0 or item.node >= sema.ast.node_count():
             let invalid = AnalysisFact.new(AnalysisStage.Ast, AnalysisFactKind.Invariant)
             invalid.id = node
             invalid.parent = node
-            invalid.index = ci
+            invalid.index = ci as i32
             invalid.name = f"node:{node}"
-            invalid.detail = f"invalid structural child role={analysis_ast_child_role(sema, node, ci)} child={child}"
+            invalid.detail = f"invalid structural child role={item.role} child={item.node}"
             report.add(invalid)
             continue
-        analysis_collect_ast_node_tree(report, sema, child, node, analysis_ast_child_role(sema, node, ci), depth - 1, path, source)
+        analysis_collect_ast_node_tree(report, sema, item.node, node, item.role, depth - 1, path, source)
 
 fn analysis_collect_requested_node(mut report: AnalysisReport, sema: &Sema, request: &str, source_path: &str, source_text: &str):
     if not request.starts_with("explain:node:"):
@@ -559,59 +573,59 @@ fn analysis_collect_requested_node(mut report: AnalysisReport, sema: &Sema, requ
     analysis_collect_ast_node_tree(report, sema, node, -1, "root", 4, source_path, source_text)
 
 fn analysis_collect_signatures(mut report: AnalysisReport, sema: &Sema, source_path: &str):
-    for si in 0..sema.sig_names.len() as i32:
+    for si in 0..sema.sig_names.len():
         let sym = sema.sig_names[si]
         let name = sema.pool_resolve(sym)
         let sig = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.Signature)
-        sig.id = si
+        sig.id = si as i32
         sig.symbol = sym
         sig.type_id = sema.sig_ret_types[si]
-        sig.index = sema.sig_get_param_count(si)
+        sig.index = sema.sig_get_param_count(si as i32)
         sig.flags = (sema.sig_variadic[si] != 0) as i32
         sig.path = analysis_sig_path(sema, sym, source_path)
         sig.name = with_str_clone_ref(name)
-        let decl = sema.receiver_decl_node_for_sig(si)
+        let decl = sema.receiver_decl_node_for_sig(si as i32)
         sig.node = decl
         sig.detail = f"params={sig.index} return={sig.type_id} variadic={sig.flags} decl-node={decl} name-decl-node={sema.fn_symbol_decl_node(sym)} declared-unsafe={sema.fn_decl_is_unsafe(decl)} name-unsafe={sema.fn_symbol_is_unsafe(sym)}"
         report.add(sig.owned_copy())
 
-        for pi in 0..sema.sig_get_param_count(si):
+        for pi in 0..sema.sig_get_param_count(si as i32):
             let param = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.Parameter)
-            param.id = sema.sig_param_eff_starts[si] + pi
-            param.parent = si
+            param.id = (sema.sig_param_eff_starts[si] + pi) as i32
+            param.parent = si as i32
             param.symbol = sym
             param.index = pi
-            param.type_id = sema.sig_param_type(si, pi)
-            param.effects = sema.sig_param_effect(si, pi)
-            param.flags = (sema.sig_param_uses_value_ref_abi(si, pi) != 0) as i32
+            param.type_id = sema.sig_param_type(si as i32, pi)
+            param.effects = sema.sig_param_effect(si as i32, pi)
+            param.flags = (sema.sig_param_uses_value_ref_abi(si as i32, pi) != 0) as i32
             param.path = with_str_clone_ref(sig.path)
             param.name = with_str_clone_ref(name)
             // The declared type's span (D172: a `&T` parameter whose body
             // writes it is a `mut p: T` one, rewritten at this span).
             var declared_ref = false
             if decl > 0:
-                let meta = sema.ast.find_fn_meta(decl)
+                let meta = sema.ast.find_fn_meta(decl as NodeId)
                 if meta >= 0 and pi < sema.ast.fn_meta_param_count(meta):
                     let type_node = sema.ast.fn_param_type(sema.ast.fn_meta_param_start(meta), pi)
                     if type_node > 0:
                         param.node = type_node
-                        param.start = sema.ast.get_start(type_node)
-                        param.end = sema.ast.get_end(type_node)
-                        declared_ref = sema.ast.kind(type_node) == NodeKind.NK_TYPE_REF
-            param.detail = analysis_param_class(sema, si, pi) ++ f" direct={sema.sig_param_direct_effect(si, pi)} final={param.effects} value-ref={param.flags} declared-ref={declared_ref}"
+                        param.start = sema.ast.get_start(type_node as NodeId)
+                        param.end = sema.ast.get_end(type_node as NodeId)
+                        declared_ref = sema.ast.kind(type_node as NodeId) == NodeKind.NK_TYPE_REF
+            param.detail = analysis_param_class(sema, si as i32, pi) ++ f" direct={sema.sig_param_direct_effect(si as i32, pi)} final={param.effects} value-ref={param.flags} declared-ref={declared_ref}"
             report.add(param.owned_copy())
 
             let abi = param
             abi.stage = AnalysisStage.Abi
             report.add(abi)
-        let receiver = sema.sig_receiver_mode(si)
+        let receiver = sema.sig_receiver_mode(si as i32)
         if receiver != ReceiverMode.None:
             let fact = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.Receiver)
-            fact.id = si
-            fact.parent = si
+            fact.id = si as i32
+            fact.parent = si as i32
             fact.symbol = sym
             fact.index = 0
-            fact.type_id = if sema.sig_get_param_count(si) > 0: sema.sig_param_type(si, 0) else: 0
+            fact.type_id = if sema.sig_get_param_count(si as i32) > 0: sema.sig_param_type(si as i32, 0) else: 0
             fact.effects = if si < sema.sig_receiver_required_effects.len(): sema.sig_receiver_required_effects[si] else: 0
             fact.flags = receiver as i32
             fact.path = with_str_clone_ref(sig.path)
@@ -703,18 +717,19 @@ fn analysis_collect_global_effects(mut report: AnalysisReport, sema: &Sema, sour
         fact.index = 3
         fact.parent = sema.global_drop_impl_targets[at]
         fact.type_id = sema.global_drop_impl_targets[(at + 2)]
-        fact.symbol = sema.ast.get_data0(decl)
+        fact.symbol = sema.ast.get_data0(decl as NodeId)
         fact.name = sema.pool_resolve(fact.symbol)
         fact.detail = f"drop-target dyn={sema.type_name(fact.parent)} target-type={sema.type_name(fact.type_id)} lookup-context={sema.global_drop_impl_contexts[di]} branch=" ++ (if fact.type_id > 0: "enqueue-target" else: "skip-target")
         report.add(analysis_global_location(fact, sema, decl, source_path, source_text))
-    for tid in 1..sema.type_kinds.len() as i32:
-        if not sema.global_user_drop_types.contains(tid): continue
+    for tid in 1..sema.type_kinds.len():
+        let tid_i32 = tid as i32
+        if not sema.global_user_drop_types.contains(tid_i32): continue
         let fact = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.GlobalEffect)
-        fact.id = tid
+        fact.id = tid_i32
         fact.index = 4
-        fact.type_id = tid
-        fact.flags = sema.global_user_drop_types.get(tid).unwrap()
-        fact.name = sema.type_name(tid)
+        fact.type_id = tid_i32
+        fact.flags = sema.global_user_drop_types.get(tid_i32).unwrap()
+        fact.name = sema.type_name(tid_i32)
         fact.detail = f"drop-type user-drop={fact.flags}"
         report.add(fact)
 
@@ -736,9 +751,9 @@ fn analysis_collect_specializations(mut report: AnalysisReport, sema: &Sema, sou
         let fact = AnalysisFact.new(AnalysisStage.Sema, AnalysisFactKind.Specialization)
         fact.id = si as i32
         fact.parent = sig
-        fact.node = node
+        fact.node = node as i32
         fact.symbol = mono
-        fact.index = subst_count
+        fact.index = subst_count as i32
         fact.path = analysis_sig_path(sema, mono, source_path)
         fact.name = with_str_clone_ref(sema.pool_resolve(mono))
         fact.detail = parts.join("")
@@ -774,7 +789,7 @@ fn analysis_collect_resolved_calls(mut report: AnalysisReport, sema: &Sema, sour
         fact.id = node
         fact.parent = sig
         fact.symbol = mono
-        fact.index = if sema.has_resolved_call_args(node): sema.get_resolved_call_arg_count(node) else: sema.ast.get_data2(node)
+        fact.index = if sema.has_resolved_call_args(node): sema.get_resolved_call_arg_count(node) else: sema.ast.get_data2(node as NodeId)
         fact.name = if mono != 0: with_str_clone_ref(sema.pool_resolve(mono)) else: "<unresolved>"
         fact.detail = f"resolved-call sig={sig} mono={mono} args={fact.index}"
         fact = analysis_with_node_location(fact, sema, node, source_path, source_text)
@@ -846,11 +861,7 @@ fn analysis_collect_diagnostics(mut report: AnalysisReport, sema: &Sema, diagnos
         fact.start = diag.primary.start
         fact.end = diag.primary.end
         fact.name = if diag.code.len() > 0: diag.code else: diag.message
-        var subject = ""
-        for si in 0..sema.source_text_file_ids.len():
-            if sema.source_text_file_ids[si] == diag.primary.file:
-                subject = with_str_clone_ref(sema.source_text_names[si])
-                break
+        var subject = sema.source_name_for_file_id(diag.primary.file)
         if subject.len() == 0:
             for di in 0..sema.decl_source_file_ids.len():
                 if sema.decl_source_file_ids[di] == diag.primary.file:
@@ -905,23 +916,23 @@ fn analysis_source_for_path(sema: &Sema, path: &str, fallback: &str) -> str:
     with_str_clone_ref(fallback)
 
 fn analysis_call_receiver_node(sema: &Sema, call_node: i32) -> i32:
-    if call_node <= 0 or call_node >= sema.ast.node_count() or sema.ast.kind(call_node) != NodeKind.NK_CALL: return 0
-    let callee = sema.ast.get_data0(call_node)
+    if call_node <= 0 or call_node >= sema.ast.node_count() or sema.ast.kind(call_node as NodeId) != NodeKind.NK_CALL: return 0
+    let callee = sema.ast.get_data0(call_node as NodeId)
     if callee <= 0 or callee >= sema.ast.node_count(): return 0
-    let kind = sema.ast.kind(callee)
-    if kind == NodeKind.NK_FIELD_ACCESS or kind == NodeKind.NK_COMPUTED_FIELD_ACCESS: return sema.ast.get_data0(callee)
+    let kind = sema.ast.kind(callee as NodeId)
+    if kind == NodeKind.NK_FIELD_ACCESS or kind == NodeKind.NK_COMPUTED_FIELD_ACCESS: return sema.ast.get_data0(callee as NodeId)
     0
 
 fn analysis_call_argument_node(sema: &Sema, call_node: i32, arg_index: i32, mir_count: i32) -> i32:
-    if call_node <= 0 or call_node >= sema.ast.node_count() or sema.ast.kind(call_node) != NodeKind.NK_CALL: return 0
+    if call_node <= 0 or call_node >= sema.ast.node_count() or sema.ast.kind(call_node as NodeId) != NodeKind.NK_CALL: return 0
     let resolved = sema.has_resolved_call_args(call_node)
-    let source_count = if resolved: sema.get_resolved_call_arg_count(call_node) else: sema.ast.get_data2(call_node)
+    let source_count = if resolved: sema.get_resolved_call_arg_count(call_node) else: sema.ast.get_data2(call_node as NodeId)
     let receiver_offset = (source_count + 1 == mir_count) as i32
     if receiver_offset == 1 and arg_index == 0: return analysis_call_receiver_node(sema, call_node)
     let source_index = arg_index - receiver_offset
     if source_index < 0 or source_index >= source_count: return 0
     if resolved: return sema.get_resolved_call_arg(call_node, source_index)
-    sema.ast.get_extra(sema.ast.get_data1(call_node) + source_index)
+    sema.ast.get_extra(sema.ast.get_data1(call_node as NodeId) + source_index)
 
 fn analysis_collect_mir_call(mut report: AnalysisReport, mir_mod: &MirModule, body: &MirBody, sema: &Sema, pool: &InternPool, call_id: i32, source_path: &str, source_text: &str):
     let sig = body.call_sig_index(call_id)
@@ -930,7 +941,7 @@ fn analysis_collect_mir_call(mut report: AnalysisReport, mir_mod: &MirModule, bo
     let count = body.call_arg_counts[call_id]
     let intrinsic = body.call_intrinsic(call_id)
     let required = body.call_requires_contract(call_id)
-    let name = if mono != 0: with_str_clone_ref(pool.resolve(mono)) else if sig >= 0 and sig < sema.sig_names.len(): with_str_clone_ref(sema.pool_resolve(sema.sig_names[sig])) else: "<unresolved>"
+    let name = if mono != 0: with_str_clone_ref(pool.resolve(mono as Symbol)) else if sig >= 0 and sig < sema.sig_names.len(): with_str_clone_ref(sema.pool_resolve(sema.sig_names[sig])) else: "<unresolved>"
     var call = AnalysisFact.new(AnalysisStage.Mir, AnalysisFactKind.Call)
     call.id = call_id
     call.parent = sig
@@ -967,20 +978,20 @@ fn analysis_collect_mir_call(mut report: AnalysisReport, mir_mod: &MirModule, bo
         report.add(arg)
 
 fn analysis_collect_mir(mut report: AnalysisReport, mir_mod: &MirModule, sema: &Sema, pool: &InternPool, source_path: &str, source_text: &str):
-    for bi in 0..mir_mod.bodies.len() as i32:
+    for bi in 0..mir_mod.bodies.len():
         let body = &mir_mod.bodies[bi]
         let body_fact = AnalysisFact.new(AnalysisStage.Mir, AnalysisFactKind.Body)
-        body_fact.id = bi
+        body_fact.id = bi as i32
         body_fact.body_sym = body.fn_sym
         body_fact.symbol = body.fn_sym
         body_fact.index = body.block_count()
-        body_fact.name = with_str_clone_ref(pool.resolve(body.fn_sym))
+        body_fact.name = with_str_clone_ref(pool.resolve(body.fn_sym as Symbol))
         body_fact.detail = f"locals={body.local_count()} blocks={body.block_count()} calls={body.call_arg_starts.len()} failed={body.lowering_failed}"
         report.add(body_fact.owned_copy())
         for li in 0..body.local_count():
             let local = AnalysisFact.new(AnalysisStage.Mir, AnalysisFactKind.Local)
             local.id = li
-            local.parent = bi
+            local.parent = bi as i32
             local.body_sym = body.fn_sym
             local.symbol = body.local_names[li]
             local.index = li
@@ -989,15 +1000,15 @@ fn analysis_collect_mir(mut report: AnalysisReport, mir_mod: &MirModule, sema: &
             local.name = with_str_clone_ref(body_fact.name)
             local.detail = f"_{li} ty={local.type_id} mut={body.local_mutables[li]}"
             report.add(local)
-        for pi in 0..body.place_locals.len() as i32:
+        for pi in 0..body.place_locals.len():
             let place = AnalysisFact.new(AnalysisStage.Mir, AnalysisFactKind.Place)
-            place.id = pi
+            place.id = pi as i32
             place.parent = body.place_locals[pi]
             place.body_sym = body.fn_sym
             place.index = body.place_proj_counts[pi]
             place.type_id = body.place_sema_types[pi]
             place.name = with_str_clone_ref(body_fact.name)
-            place.detail = mir_place_text(body, pi)
+            place.detail = mir_place_text(body, pi as i32)
             report.add(place)
         for ci in 0..body.call_arg_starts.len():
             analysis_collect_mir_call(report, mir_mod, body, sema, pool, ci as i32, source_path, source_text)
@@ -1239,7 +1250,7 @@ fn analysis_audit_storage(mut report: AnalysisReport, sema: &Sema):
         let method_count = sema.ast.trait_method_count(trait_node)
         trait_methods = trait_methods + method_count
         if method_start < 0 or method_count < 0 or method_start + method_count * TRAIT_METHOD_STRIDE > sema.ast.extra_len():
-            report.fail(f"trait {trait_node}: invalid method table start={method_start} count={method_count} extra={sema.ast.extra_len()}")
+            report.fail(f"trait {trait_node as i32}: invalid method table start={method_start} count={method_count} extra={sema.ast.extra_len()}")
             continue
         var previous_end = sema.ast.get_start(trait_node)
         for mi in 0..method_count:
@@ -1248,13 +1259,13 @@ fn analysis_audit_storage(mut report: AnalysisReport, sema: &Sema):
             let param_count = sema.ast.trait_method_field(trait_node, mi, TRAIT_METHOD_PARAM_COUNT)
             let source_start = sema.ast.trait_method_field(trait_node, mi, TRAIT_METHOD_SOURCE_START)
             let source_end = sema.ast.trait_method_field(trait_node, mi, TRAIT_METHOD_SOURCE_END)
-            if name == 0: report.fail(f"trait {trait_node} method {mi}: missing name symbol")
+            if name == 0: report.fail(f"trait {trait_node as i32} method {mi}: missing name symbol")
             if param_start < 0 or param_count < 0 or param_start + param_count * FN_PARAM_STRIDE > sema.ast.extra_len():
-                report.fail(f"trait {trait_node} method {mi}: invalid param range start={param_start} count={param_count}")
+                report.fail(f"trait {trait_node as i32} method {mi}: invalid param range start={param_start} count={param_count}")
             if source_start < sema.ast.get_start(trait_node) or source_end < source_start or source_end > sema.ast.get_end(trait_node):
-                report.fail(f"trait {trait_node} method {mi}: invalid source span {source_start}..{source_end}")
+                report.fail(f"trait {trait_node as i32} method {mi}: invalid source span {source_start}..{source_end}")
             if source_start < previous_end:
-                report.fail(f"trait {trait_node} method {mi}: source spans overlap or are out of order")
+                report.fail(f"trait {trait_node as i32} method {mi}: source spans overlap or are out of order")
             previous_end = source_end
     let trait_fact = AnalysisFact.new(AnalysisStage.Ast, AnalysisFactKind.Invariant)
     trait_fact.id = trait_count
@@ -1275,12 +1286,12 @@ fn analysis_audit_storage(mut report: AnalysisReport, sema: &Sema):
         if marked_extend: extend_count = extend_count + 1
         let source = sema.source_text_for_file_id(sema.decl_source_file_id_for_index(di))
         let start = sema.ast.get_start(impl_node)
-        var finish = start + 16
-        if finish > source.len(): finish = source.len() as i32
-        let prefix = if start >= 0 and start < finish: analysis_slice(source, start, finish) else: ""
+        var finish: isize = start + 16
+        if finish > source.len(): finish = source.len()
+        let prefix = if start >= 0 and start < finish: analysis_slice(source, start, finish as i32) else: ""
         let spelled_extend = prefix.starts_with("extend") or prefix.starts_with("pub extend")
         if marked_extend != spelled_extend:
-            report.fail(f"impl declaration {impl_node}: parser kind metadata disagrees with source prefix '{prefix}'")
+            report.fail(f"impl declaration {impl_node as i32}: parser kind metadata disagrees with source prefix '{prefix}'")
     let impl_kind_fact = AnalysisFact.new(AnalysisStage.Ast, AnalysisFactKind.Invariant)
     impl_kind_fact.id = impl_count
     impl_kind_fact.index = extend_count
@@ -1294,6 +1305,10 @@ fn analysis_audit_method_registrations(mut report: AnalysisReport, sema: &Sema):
     if sema.extension_method_syms.len() != ext_count or sema.extension_method_fn_syms.len() != ext_count or
             sema.extension_method_sig_idxs.len() != ext_count or sema.extension_method_paths.len() != ext_count:
         report.fail(f"extension registry tables are not parallel: owners={ext_count} methods={sema.extension_method_syms.len()} fns={sema.extension_method_fn_syms.len()} sigs={sema.extension_method_sig_idxs.len()} paths={sema.extension_method_paths.len()}")
+    let te_count = sema.trait_ext_trait_keys.len()
+    if sema.trait_ext_impl_nodes.len() != te_count or sema.trait_ext_method_syms.len() != te_count or
+            sema.trait_ext_fn_syms.len() != te_count or sema.trait_ext_paths.len() != te_count:
+        report.fail(f"trait extension registry tables are not parallel: traits={te_count} impls={sema.trait_ext_impl_nodes.len()} methods={sema.trait_ext_method_syms.len()} fns={sema.trait_ext_fn_syms.len()} paths={sema.trait_ext_paths.len()}")
     var methods = 0
     var inherent = 0
     var extensions = 0
@@ -1324,8 +1339,8 @@ fn analysis_audit_frozen_calls(mut report: AnalysisReport, sema: &Sema, mir_mod:
         let caller_path = analysis_sig_path(sema, body.fn_sym, "")
         if not analysis_is_frozen_consumer(caller_path):
             continue
-        for ci in 0..body.call_arg_starts.len() as i32:
-            let sig = body.call_sig_index(ci)
+        for ci in 0..body.call_arg_starts.len():
+            let sig = body.call_sig_index(ci as i32)
             if sig < 0 or sig >= sema.sig_names.len():
                 continue
             let callee_sym = sema.sig_names[sig]
@@ -1336,9 +1351,9 @@ fn analysis_audit_frozen_calls(mut report: AnalysisReport, sema: &Sema, mir_mod:
             if mode != ReceiverMode.Mut and mode != ReceiverMode.Move:
                 continue
             let fact = AnalysisFact.new(AnalysisStage.Mir, AnalysisFactKind.Invariant)
-            fact.id = ci
+            fact.id = ci as i32
             fact.parent = sig
-            fact.node = body.call_ast_node(ci)
+            fact.node = body.call_ast_node(ci as i32)
             fact.body_sym = body.fn_sym
             fact.symbol = callee_sym
             fact.flags = mode as i32
@@ -1497,29 +1512,30 @@ fn analysis_audit_phase(mut report: AnalysisReport, sema: &Sema, mir_mod: &MirMo
         report.fail("symbols are not frozen at the MIR analysis boundary")
     if sema.types_frozen == 0:
         report.fail("types are not frozen at the MIR analysis boundary")
-    for ti in 0..sema.type_kinds.len() as i32:
-        if not sema.layout_size_cache.contains(ti): report.fail(f"type {ti}: layout-size cache miss")
-        if not sema.layout_align_cache.contains(ti): report.fail(f"type {ti}: layout-align cache miss")
-        if not sema.is_copy_cache.contains(ti): report.fail(f"type {ti}: is-copy cache miss")
-        if not sema.needs_drop_result_cache.contains(ti): report.fail(f"type {ti}: needs-drop cache miss")
-        if not sema.unwrapped_type_cache.contains(ti): report.fail(f"type {ti}: unwrapped-type cache miss")
-        let field_count = sema.type_reflection_field_count(ti)
+    for ti in 0..sema.type_kinds.len():
+        let ti_i32 = ti as i32
+        if not sema.layout_size_cache.contains(ti_i32): report.fail(f"type {ti}: layout-size cache miss")
+        if not sema.layout_align_cache.contains(ti_i32): report.fail(f"type {ti}: layout-align cache miss")
+        if not sema.is_copy_cache.contains(ti_i32): report.fail(f"type {ti}: is-copy cache miss")
+        if not sema.needs_drop_result_cache.contains(ti_i32): report.fail(f"type {ti}: needs-drop cache miss")
+        if not sema.unwrapped_type_cache.contains(ti_i32): report.fail(f"type {ti}: unwrapped-type cache miss")
+        let field_count = sema.type_reflection_field_count(ti_i32)
         for fi in 0..field_count:
-            if not sema.layout_field_offset_cache.contains(sema_pair_key(ti, fi)):
+            if not sema.layout_field_offset_cache.contains(sema_pair_key(ti_i32, fi)):
                 report.fail(f"type {ti} field {fi}: layout-offset cache miss")
-            if sema.get_type_kind(ti as TypeId) == TypeKind.TY_GENERIC_INST and not sema.generic_struct_field_index_type_cache.contains(sema_pair_key(ti, fi)):
+            if sema.get_type_kind(ti as TypeId) == TypeKind.TY_GENERIC_INST and not sema.generic_struct_field_index_type_cache.contains(sema_pair_key(ti_i32, fi)):
                 report.fail(f"type {ti} field {fi}: generic field-type cache miss")
         if sema.get_type_kind(ti as TypeId) == TypeKind.TY_TUPLE:
             for ei in 0..sema.get_type_d1(ti as TypeId):
-                if not sema.layout_field_offset_cache.contains(sema_pair_key(ti, ei)):
+                if not sema.layout_field_offset_cache.contains(sema_pair_key(ti_i32, ei)):
                     report.fail(f"type {ti} element {ei}: tuple layout-offset cache miss")
-        if sema.get_type_kind(ti as TypeId) == TypeKind.TY_ENUM and sema.disc_repr_types.contains(ti):
-            if not sema.disc_value_starts.contains(ti):
+        if sema.get_type_kind(ti as TypeId) == TypeKind.TY_ENUM and sema.disc_repr_types.contains(ti_i32):
+            if not sema.disc_value_starts.contains(ti_i32):
                 report.fail(f"type {ti}: no per-declaration discriminant table")
-            let variant_count = sema.type_reflection_variant_count(ti)
+            let variant_count = sema.type_reflection_variant_count(ti_i32)
             let type_sym = sema.get_type_d0(ti as TypeId)
             for vi in 0..variant_count:
-                let variant_sym = sema.type_reflection_variant_name(ti, vi)
+                let variant_sym = sema.type_reflection_variant_name(ti_i32, vi)
                 let qualified = sema.pool_resolve(type_sym) ++ "." ++ sema.pool_resolve(variant_sym)
                 let qualified_sym = sema.pool_lookup_symbol(qualified)
                 if qualified_sym == 0 or not sema.variant_lookup.contains(qualified_sym):
@@ -1685,9 +1701,14 @@ fn analysis_term_successors(body: &MirBody, bb: i32):
 // (producer discovery); otherwise only the known pool fields.
 type PoolViewOrigins { origin: List[i32], field: List[i32] }
 
+fn analysis_bare_place_local(body: &MirBody, place_id: i32) -> i32:
+    if place_id >= 0 and place_id < body.place_locals.len() and body.place_proj_counts[place_id] == 0:
+        return body.place_locals[place_id]
+    -1
+
 fn analysis_pool_view_locals(body: &MirBody, sema: &Sema, producers: &HashMap[i32, i32, Minted], fields: &HashMap[i32, i32, Minted], any_field: bool) -> PoolViewOrigins:
-    let origin: List[i32] = []
-    let field: List[i32] = []
+    let origin = []
+    let field = []
     for li in 0..body.local_count():
         origin.push(0)
         field.push(-1)
@@ -1695,30 +1716,29 @@ fn analysis_pool_view_locals(body: &MirBody, sema: &Sema, producers: &HashMap[i3
         if body.term_kind(bb) != TermKind.TK_CALL: continue
         let callee = analysis_call_callee_sym(body, sema, bb)
         if callee == 0 or not producers.contains(callee): continue
-        let dest = body.term_data2(bb)
-        if dest >= 0 and dest < body.place_locals.len() and body.place_proj_counts[dest] == 0:
-            origin[body.place_locals[dest]] = callee
-            field[body.place_locals[dest]] = producers.get(callee).unwrap()
+        let dl = analysis_bare_place_local(body, body.term_data2(bb))
+        if dl >= 0:
+            origin[dl] = callee
+            field[dl] = producers.get(callee).unwrap()
     for si in 0..body.stmt_count():
         if body.stmt_kind(si) != StmtKind.Assign: continue
-        let dest = body.stmt_data0(si)
-        if dest < 0 or dest >= body.place_locals.len() or body.place_proj_counts[dest] != 0: continue
+        let dl = analysis_bare_place_local(body, body.stmt_data0(si))
+        if dl < 0: continue
         let rv = body.stmt_data1(si)
         if rv < 0 or rv >= body.rval_kinds.len() or body.rval_kinds[rv] != RvalueKind.RK_REF: continue
         let token = analysis_place_indexed_field(body, body.rval_d1[rv])
         if token < 0 or not (any_field or fields.contains(token)): continue
-        origin[body.place_locals[dest]] = -1
-        field[body.place_locals[dest]] = token
+        origin[dl] = -1
+        field[dl] = token
     var changed = true
     while changed:
         changed = false
         for si in 0..body.stmt_count():
             if body.stmt_kind(si) != StmtKind.Assign: continue
-            let dest = body.stmt_data0(si)
-            if dest < 0 or dest >= body.place_locals.len() or body.place_proj_counts[dest] != 0: continue
+            let dl = analysis_bare_place_local(body, body.stmt_data0(si))
+            if dl < 0: continue
             let src = analysis_rvalue_bare_copy_local(body, body.stmt_data1(si))
             if src < 0 or origin[src] == 0: continue
-            let dl = body.place_locals[dest]
             if origin[dl] == 0:
                 origin[dl] = origin[src]
                 field[dl] = field[src]
@@ -1834,7 +1854,7 @@ fn analysis_audit_pool_views(mut report: AnalysisReport, sema: &Sema, mir_mod: &
         let blocks = body.block_count()
         let state: List[i32] = []
         for i in 0..blocks * locals: state.push(0)
-        let seen: HashMap[i32, i32, Minted] = [:]
+        var seen: HashMap[i32, i32, Minted] = [:]
         let fn_name = with_str_clone_ref(sema.pool_resolve(body.fn_sym))
         let fn_path = analysis_sig_path(sema, body.fn_sym, source_path)
         let fn_source = analysis_source_for_path(sema, fn_path, source_text)
@@ -1871,28 +1891,18 @@ fn analysis_audit_pool_views(mut report: AnalysisReport, sema: &Sema, mir_mod: &
                     var reads_text = ""
                     for ri in 0..reads.len(): reads_text = reads_text ++ f" {reads[ri]}"
                     report.note(f"pool-views-trace:   stmt {si} dest=_{dest_local} rvalue-kind={body.rval_kinds[body.stmt_data1(si)]} reads=[{reads_text} ]")
-                for ri in 0..reads.len():
-                    let li = reads[ri]
-                    if li >= 0 and origin[li] != 0 and cur[li] != 0 and not seen.contains(li):
-                        seen.insert(li, 1)
-                        hits = hits + 1
-                        report.fail(analysis_pool_view_hit(sema, body, fn_name, fn_path, fn_source, li, origin[li], "read", body.stmt_spans[si], cur[li], reaches.get(sema_pair_key(cur[li], field[li])).unwrap()))
-                if dest_local >= 0 and body.place_proj_counts[dest] == 0: cur[dest_local] = 0
+                hits = hits + analysis_record_pool_view_hits(report, seen, sema, body, fn_name, fn_path, fn_source, reads, origin, field, cur, reaches, "read", body.stmt_spans[si])
+                let bare_dest = analysis_bare_place_local(body, dest)
+                if bare_dest >= 0: cur[bare_dest] = 0
             let term_reads = analysis_term_read_locals(body, bb)
-            for term_read in term_reads:
-                let li = term_read
-                if li >= 0 and origin[li] != 0 and cur[li] != 0 and not seen.contains(li):
-                    seen.insert(li, 1)
-                    hits = hits + 1
-                    report.fail(analysis_pool_view_hit(sema, body, fn_name, fn_path, fn_source, li, origin[li], "passed", body.bb_term_spans[bb], cur[li], reaches.get(sema_pair_key(cur[li], field[li])).unwrap()))
+            hits = hits + analysis_record_pool_view_hits(report, seen, sema, body, fn_name, fn_path, fn_source, term_reads, origin, field, cur, reaches, "passed", body.bb_term_spans[bb])
             if body.term_kind(bb) == TermKind.TK_CALL:
                 let callee = analysis_call_callee_sym(body, sema, bb)
                 if callee != 0:
                     for li in 0..locals:
                         if origin[li] != 0 and (cur[li] == 0 or callee < cur[li]) and reaches.contains(sema_pair_key(callee, field[li])): cur[li] = callee
-                let dest = body.term_data2(bb)
-                let dest_local = analysis_place_local(body, dest)
-                if dest_local >= 0 and body.place_proj_counts[dest] == 0: cur[dest_local] = 0
+                let bare_dest = analysis_bare_place_local(body, body.term_data2(bb))
+                if bare_dest >= 0: cur[bare_dest] = 0
             let succs = analysis_term_successors(body, bb)
             for succ in succs:
                 let nb = succ
@@ -1913,6 +1923,15 @@ fn analysis_audit_pool_views(mut report: AnalysisReport, sema: &Sema, mir_mod: &
     if producers.len() == 0:
         report.note("pool-views: no body returns a reference into a field-held container; nothing to audit")
 
+fn analysis_record_pool_view_hits(mut report: AnalysisReport, mut seen: HashMap[i32, i32, Minted], sema: &Sema, body: &MirBody, fn_name: &str, fn_path: &str, fn_source: &str, reads: &List[i32], origin: &List[i32], field: &List[i32], cur: &List[i32], reaches: &HashMap[i64, i32, Minted], use_kind: &str, span: i32) -> i32:
+    var added = 0
+    for li in reads:
+        if li >= 0 and origin[li] != 0 and cur[li] != 0 and not seen.contains(li):
+            seen.insert(li, 1)
+            added = added + 1
+            report.fail(analysis_pool_view_hit(sema, body, fn_name, fn_path, fn_source, li, origin[li], use_kind, span, cur[li], reaches.get(sema_pair_key(cur[li], field[li])).unwrap()))
+    added
+
 fn analysis_pool_view_hit(sema: &Sema, body: &MirBody, fn_name: &str, fn_path: &str, fn_source: &str, li: i32, origin: i32, use_kind: &str, span: i32, poisoner: i32, grower: i32):
     let from = if origin > 0: " from " ++ sema.pool_resolve(origin) else: " (direct element ref)"
     "pool-view: " ++ fn_name ++ ": " ++ analysis_local_label(body, sema, li) ++ from ++ " is " ++ use_kind ++ " at " ++ fn_path ++
@@ -1928,10 +1947,10 @@ fn analysis_move_site_file_name(sema: &Sema, file_id: FileId, root_path: &str) -
 
 fn analysis_move_site_shape(sema: &Sema, node: i32) -> str:
     var n = node
-    while n > 0 and (sema.ast.kind(n) == NodeKind.NK_GROUPED or sema.ast.kind(n) == NodeKind.NK_NO_SUSPEND):
-        n = sema.ast.get_data0(n)
+    while n > 0 and (sema.ast.kind(n as NodeId) == NodeKind.NK_GROUPED or sema.ast.kind(n as NodeId) == NodeKind.NK_NO_SUSPEND):
+        n = sema.ast.get_data0(n as NodeId)
     if n <= 0: return "other"
-    let k = sema.ast.kind(n)
+    let k = sema.ast.kind(n as NodeId)
     if k == NodeKind.NK_IDENT: return "ident"
     if k == NodeKind.NK_FIELD_ACCESS: return "field"
     "other"
@@ -1960,7 +1979,7 @@ fn analysis_move_sites(sema: &Sema, source_path: &str):
         total = total + 1
         let file_name = analysis_move_site_file_name(sema, file_id, source_path)
         let text = sema.source_text_for_file_id(file_id)
-        let start = sema.ast.get_start(arg_node)
+        let start = sema.ast.get_start(arg_node as NodeId)
         let line = analysis_line_for_offset(text, start)
         let col = analysis_column_for_offset(text, start)
         let root = if root_sym != 0: with_str_clone_ref(sema.pool_resolve(root_sym)) else: "<rvalue>"
@@ -2202,14 +2221,22 @@ fn analysis_seam_retention_rows(sema: &Sema, body: &MirBody, fn_name: &str, path
             rows.push(path ++ f"\t{span}\t{fn_name}\tretained-unowned-copy\t{retained_by}\t_{want}\t" ++ sema.type_name(candidate_types[ci]) ++ "\n")
     rows
 
+fn analysis_record_seam_row(mut seen: HashMap[str, i32], mut counts: List[i32], mut report_lines: List[str], r: SeamRow):
+    if r.ok != 0 and not seen.contains(r.key):
+        seen.insert(r.key, 1)
+        counts[r.class_idx] = counts[r.class_idx] + 1
+        if r.actionable != 0:
+            counts[6] = counts[6] + 1
+        report_lines.push(r.row)
+
 fn analysis_seam_sites(sema: &Sema, mir_mod: &MirModule, source_path: &str, source_text: &str):
     var out = "path\toffset\tfn\tclass\ttier\tcontext\tplace\ttype\n"
-    let report_lines: List[str] = []
-    let counts: List[i32] = []
+    var report_lines: List[str] = []
+    var counts: List[i32] = []
     for _ci in 0..7:
         counts.push(0)
     var escapes = 0
-    let seen: HashMap[str, i32] = [:]
+    var seen: HashMap[str, i32] = [:]
     for bi in 0..mir_mod.bodies.len():
         let body = &mir_mod.bodies[bi]
         if body.lowering_failed != 0:
@@ -2249,13 +2276,7 @@ fn analysis_seam_sites(sema: &Sema, mir_mod: &MirModule, source_path: &str, sour
                 pending.push(body.rval_d0[rv])
                 contexts.push("read")
             for pi in 0..pending.len():
-                var r = analysis_seam_row(sema, body, fn_name, fn_path, span, pending[pi], contexts[pi])
-                if r.ok != 0 and not seen.contains(r.key):
-                    seen.insert(move r.key, 1)
-                    counts[r.class_idx] = counts[r.class_idx] + 1
-                    if r.actionable != 0:
-                        counts[6] = counts[6] + 1
-                    report_lines.push(move r.row)
+                analysis_record_seam_row(seen, counts, report_lines, analysis_seam_row(sema, body, fn_name, fn_path, span, pending[pi], contexts[pi]))
         // Call arguments: retained when the callee consumes them.
         for bb in 0..body.block_count():
             if body.term_kind(bb) != TermKind.TK_CALL:
@@ -2288,13 +2309,7 @@ fn analysis_seam_sites(sema: &Sema, mir_mod: &MirModule, source_path: &str, sour
                     if pkind == TypeKind.TY_REF or pkind == TypeKind.TY_PTR:
                         continue
                     context = "call-arg-owned"
-                var cr = analysis_seam_row(sema, body, fn_name, fn_path, term_span, body.call_arg_operands[opi], context)
-                if cr.ok != 0 and not seen.contains(cr.key):
-                    seen.insert(move cr.key, 1)
-                    counts[cr.class_idx] = counts[cr.class_idx] + 1
-                    if cr.actionable != 0:
-                        counts[6] = counts[6] + 1
-                    report_lines.push(move cr.row)
+                analysis_record_seam_row(seen, counts, report_lines, analysis_seam_row(sema, body, fn_name, fn_path, term_span, body.call_arg_operands[opi], context))
     for report_line in report_lines:
         out = out ++ report_line
     let moves_ref = counts[0]
@@ -2330,11 +2345,6 @@ fn analysis_seam_sites(sema: &Sema, mir_mod: &MirModule, source_path: &str, sour
 // queried signature down to the direct seed. Packing lives in Sema
 // (effect_prov_key / effect_prov_val_*) — the encoder and this decoder share
 // one definition.
-fn analysis_effect_bit_name(bit_idx: i32) -> str:
-    if bit_idx == 0: return "consume"
-    if bit_idx == 1: return "escape_value"
-    "write"
-
 fn analysis_explain_effect_chain(sema: &Sema, sig: isize, pi: i32, bit_idx: i32, source_path: &str) -> str:
     var out = ""
     var cur_sig = sig
@@ -2355,7 +2365,7 @@ fn analysis_explain_effect_chain(sema: &Sema, sig: isize, pi: i32, bit_idx: i32,
             let fid = FileId(b)
             let text = sema.source_text_for_file_id(fid)
             let file_name = analysis_move_site_file_name(sema, fid, source_path)
-            let start = if a > 0 and a < sema.ast.node_count(): sema.ast.get_start(a) else: 0
+            let start = if a > 0 and a < sema.ast.node_count(): sema.ast.get_start(a as NodeId) else: 0
             let line = analysis_line_for_offset(text, start)
             out = out ++ f"    direct seed at {file_name}:{line} (node {a})\n"
             return out
@@ -2415,7 +2425,7 @@ fn analysis_origin_fn_matches(sema: &Sema, sym: i32, fn_name: &str):
 fn analysis_origin_where(sema: &Sema, file: FileId, node: i32, source_path: &str) -> str:
     if node <= 0 or node >= sema.ast.node_count(): return "(no node)"
     let text = sema.source_text_for_file_id(file)
-    f"{analysis_move_site_file_name(sema, file, source_path)}:{analysis_line_for_offset(text, sema.ast.get_start(node))}"
+    f"{analysis_move_site_file_name(sema, file, source_path)}:{analysis_line_for_offset(text, sema.ast.get_start(node as NodeId))}"
 
 // explain:origin:<fn>[:<binding>] — the view origins Sema recorded: per
 // parameter of <fn>, whether a returned view may come from it and whether
@@ -2538,34 +2548,40 @@ fn analysis_find_symbol(report: &AnalysisReport, name: &str) -> i32:
             return fact.symbol
     0
 
+type AnalysisCallBfs {
+    queue: List[i32],
+    pred: HashMap[i32, i32, Minted],
+}
+
+fn analysis_call_bfs(report: &AnalysisReport, start: i32, stop_at: i32) -> AnalysisCallBfs:
+    let queue = [start]
+    let pred: HashMap[i32, i32, Minted] = [:]
+    pred.insert(start, 0)
+    var qi = 0
+    while qi < queue.len() and (stop_at == 0 or not pred.contains(stop_at)):
+        let caller: i32 = queue[qi]
+        qi = qi + 1
+        for fact in report.facts:
+            if fact.kind != AnalysisFactKind.Call or fact.body_sym != caller or fact.symbol == 0 or pred.contains(fact.symbol):
+                continue
+            pred.insert(fact.symbol, caller)
+            queue.push(fact.symbol)
+    AnalysisCallBfs { queue, pred }
+
 fn analysis_call_path(report: &AnalysisReport, from: &str, to: &str) -> str:
     let start = analysis_find_symbol(report, from)
     let target = analysis_find_symbol(report, to)
     if start == 0 or target == 0:
         return f"call-path: unresolved endpoint from={from} to={to}\n"
-    let queue: List[i32] = []
-    let pred: HashMap[i32, i32, Minted] = [:]
-    queue.push(start)
-    pred.insert(start, 0)
-    var qi = 0
-    while qi < queue.len() and not pred.contains(target):
-        let caller: i32 = queue[qi]
-        qi = qi + 1
-        for i in 0..report.facts.len():
-            let fact = report.facts[i]
-            if fact.kind != AnalysisFactKind.Call or fact.body_sym != caller or fact.symbol == 0 or pred.contains(fact.symbol):
-                continue
-            pred.insert(fact.symbol, caller)
-            queue.push(fact.symbol)
-    if not pred.contains(target):
+    let bfs = analysis_call_bfs(report, start, target)
+    if not bfs.pred.contains(target):
         return f"call-path: no path from {from} to {to}\n"
-    let reverse: List[i32] = []
+    let reverse = []
     var at = target
     while at != 0:
         reverse.push(at)
-        at = pred.get(at).unwrap()
-    let lines: List[str] = []
-    lines.push(f"call-path: {from} -> {to}\n")
+        at = bfs.pred.get(at).unwrap()
+    let lines = [f"call-path: {from} -> {to}\n"]
     var i = reverse.len() - 1
     while i >= 0:
         lines.push("  ")
@@ -2578,25 +2594,10 @@ fn analysis_call_closure(report: &AnalysisReport, root: &str) -> str:
     let start = analysis_find_symbol(report, root)
     if start == 0:
         return f"call-closure: unresolved root {root}\n"
-    let queue: List[i32] = []
-    let pred: HashMap[i32, i32, Minted] = [:]
-    queue.push(start)
-    pred.insert(start, 0)
-    var qi = 0
-    while qi < queue.len():
-        let caller: i32 = queue[qi]
-        qi = qi + 1
-        for i in 0..report.facts.len():
-            let fact = report.facts[i]
-            if fact.kind != AnalysisFactKind.Call or fact.body_sym != caller or fact.symbol == 0 or pred.contains(fact.symbol):
-                continue
-            pred.insert(fact.symbol, caller)
-            queue.push(fact.symbol)
-    let lines: List[str] = []
-    lines.push(f"call-closure: root={root} reachable={queue.len()}\n")
-    for queue_item in queue:
-        let sym = queue_item
-        let parent = pred.get(sym).unwrap()
+    let bfs = analysis_call_bfs(report, start, 0)
+    let lines = [f"call-closure: root={root} reachable={bfs.queue.len()}\n"]
+    for sym in bfs.queue:
+        let parent = bfs.pred.get(sym).unwrap()
         lines.push(analysis_symbol_name(report, sym))
         lines.push("\t")
         lines.push(if parent == 0: "<root>" else: analysis_symbol_name(report, parent))
@@ -2667,6 +2668,7 @@ fn analysis_help():
         "  explain:modules                        why each module is loaded: package, engine, prelude-closure, corpus-private, and its importers\n" ++
         "  explain:origin:<fn>[:<binding>]         the view origins Sema recorded: per parameter and per view binding\n" ++
         "  contract                                the modeled foreign contract (§16.2b): every fact with its provenance, then audit:contract\n" ++
+        "  pub-lint | ceremony-sites               D100 unused-pub lint and typed ceremony census sites (combinable with `+`, e.g. audit:all+pub-lint+ceremony-sites)\n" ++
         "  move-sites | seam-sites | cow           ownership and copy-on-write worklists\n" ++
         "  path:call:<from>:<to>                   shortest live MIR call path\n" ++
         "  closure:call:<root>                     live MIR call closure\n" ++
@@ -2676,31 +2678,144 @@ fn analysis_help():
         "symbol, owner, index, type, effects, flags, source-file, start, end, line,\n" ++
         "column, path, name, and detail.\n"
 
-fn compiler_analysis_render(report: &AnalysisReport, request: &str) -> str:
+fn analysis_audit_verdict_title(request: &str) -> str:
+    if request == "audit:calls": return "call-contract-audit"
+    if request == "audit:effects": return "effect-audit"
+    if request == "audit:storage": return "storage-audit"
+    if request == "audit:pool": return "pool-audit"
+    if request == "audit:methods": return "method-registration-audit"
+    if request == "audit:phase": return "phase-audit"
+    if request == "audit:mir": return "mir-audit"
+    if request == "audit:returns": return "return-consistency-audit"
+    if request == "audit:receivers": return "receiver-audit"
+    if request == "audit:receiver-surface": return "receiver-surface-audit"
+    if request == "audit:pool-views": return "pool-view-audit"
+    if request == "audit:contract": return "contract-audit"
+    if request == "audit:resolution": return "resolution-audit"
+    if request == "audit:codegen": return "codegen-contract-audit"
+    if request == "audit:trait-tables": return "trait-table-audit"
+    if request == "audit:all": return "compiler-analysis-audit"
+    ""
+
+fn analysis_pub_lint_package_of(path: &str) -> str:
+    if path.starts_with("<embedded-std>/") or path.starts_with("lib/std/") or path.contains("/lib/std/"): "<std>"
+    else if path.starts_with("<embedded-rt>/"): "<rt>"
+    else: "<program>"
+
+fn analysis_detail_field(detail: &str, key: &str) -> str:
+    let prefix = key ++ "="
+    for part in detail.split(" "):
+        if part.starts_with(prefix): return part.slice(prefix.len(), part.len())
+    ""
+
+fn analysis_pub_lint_source_text(mut cache: HashMap[str, str], sema: &Sema, path: &str, node: i32, source_file: i32) -> str:
+    if cache.contains(path):
+        return with_str_clone_ref(cache.get(path).unwrap())
+    var text = ""
+    if source_file > 0:
+        text = sema.source_text_for_file_id(FileId(source_file))
+    if text.len() == 0 and node > 0 and node < sema.ast.node_count():
+        text = sema.source_text_for_file_id(sema.ast.file(node as NodeId))
+    if text.len() == 0:
+        text = with_fs_read_file(path)
+    cache.insert(with_str_clone_ref(path), with_str_clone_ref(text))
+    text
+
+// D100 unused-`pub` lint directly over live analysis facts (exact parity with
+// tools/pub_lint.with, with no TSV round-trip and no second parse/sema).
+fn analysis_run_pub_lint(mut report: AnalysisReport, sema: &Sema) -> str:
+    var used_outside: HashMap[str, i32] = [:]
+    let decl_paths = List[str].with_capacity(0)
+    let decl_names = List[str].with_capacity(0)
+    let decl_starts = List[i32].with_capacity(0)
+    let decl_nodes = List[i32].with_capacity(0)
+    let decl_files = List[i32].with_capacity(0)
+    for fact in report.facts:
+        if fact.stage == AnalysisStage.Ast and fact.kind == AnalysisFactKind.Declaration:
+            if analysis_pub_lint_package_of(fact.path) != "<program>" or fact.path.starts_with("<c_import"): continue
+            if fact.name.contains("$in$"): continue
+            decl_paths.push(with_str_clone_ref(fact.path))
+            decl_names.push(with_str_clone_ref(fact.name))
+            decl_starts.push(fact.start)
+            decl_nodes.push(fact.node)
+            decl_files.push(fact.source_file)
+        else if fact.stage == AnalysisStage.Sema and fact.kind == AnalysisFactKind.Type:
+            if fact.path.len() == 0 or analysis_pub_lint_package_of(fact.path) != "<program>" or fact.path.starts_with("<c_import"): continue
+            if fact.name.contains("$in$") or fact.name.contains("["): continue
+            decl_paths.push(with_str_clone_ref(fact.path))
+            decl_names.push(with_str_clone_ref(fact.name))
+            decl_starts.push(fact.start)
+            decl_nodes.push(fact.node)
+            decl_files.push(fact.source_file)
+        else if fact.kind == AnalysisFactKind.Reference:
+            if analysis_detail_field(fact.detail, "from-package") != analysis_detail_field(fact.detail, "target-package"):
+                used_outside.insert(with_str_clone_ref(fact.name), 1)
+        else if fact.kind == AnalysisFactKind.Call or fact.kind == AnalysisFactKind.MethodResolution:
+            if analysis_pub_lint_package_of(fact.path) != "<program>":
+                used_outside.insert(with_str_clone_ref(fact.name), 1)
+    var file_cache: HashMap[str, str] = [:]
+    let lines = List[str].with_capacity(0)
+    var reported = 0
+    for (di, path) in decl_paths.enumerate():
+        let name = decl_names[di]
+        let start = decl_starts[di]
+        let text = analysis_pub_lint_source_text(file_cache, sema, path, decl_nodes[di], decl_files[di])
+        if text.len() == 0 or start < 0 or start + 4 > text.len(): continue
+        if not text[start..text.len()].starts_with("pub "): continue
+        if used_outside.contains(name): continue
+        reported = reported + 1
+        lines.push(f"{path}:{start}: pub {name} is used by nothing outside its package (D100: pub is what another package needs)\n")
+        report.fail(f"pub-lint: {path}:{start}: pub {name} is used by nothing outside its package")
+    lines.push(f"pub_lint: {decl_paths.len()} declarations in the program, {reported} pub used by nothing outside its package\n")
+    lines.join("")
+
+fn analysis_record_section(mut report: AnalysisReport, key: &str, text: &str):
+    let prefix = f"__section__\t{key}\t"
+    for (i, note) in report.notes.enumerate():
+        if note.starts_with(prefix):
+            report.notes[i] = prefix ++ text
+            return
+    report.note(prefix ++ text)
+
+fn analysis_find_section(report: &AnalysisReport, key: &str) -> str:
+    let prefix = f"__section__\t{key}\t"
+    for note in report.notes:
+        if note.starts_with(prefix):
+            return note.slice(prefix.len(), note.len())
+    ""
+
+fn analysis_render_audit_verdict(report: &AnalysisReport, label: &str) -> str:
+    let lines = List[str].with_capacity(0)
+    for note in report.notes:
+        if note.starts_with("__section__\t"): continue
+        lines.push("note: ")
+        lines.push(with_str_clone_ref(note))
+        lines.push("\n")
+    for violation in report.violations:
+        lines.push("violation: ")
+        lines.push(with_str_clone_ref(violation))
+        lines.push("\n")
+    lines.push(with_str_clone_ref(label))
+    lines.push(f": facts={report.facts.len()} violations={report.violations.len()}")
+    lines.push(if report.ok(): " ok\n" else: " FAILED\n")
+    lines.join("")
+
+fn analysis_render_single(report: &AnalysisReport, request: &str) -> str:
     if request == "help": return analysis_help()
+    if request == "pub-lint" or request == "audit:pub-lint": return analysis_find_section(report, "pub-lint")
+    if request == "ceremony-sites": return analysis_find_section(report, "ceremony-sites")
+    if request == "move-sites" or request == "seam-sites" or request == "cow":
+        let sec = analysis_find_section(report, request)
+        if sec.len() > 0: return sec
     if request == "" or request == "facts" or request == "snapshot": return report.render_facts("")
     if request.starts_with("select:"): return report.render_facts(analysis_slice(request, 7, request.len()))
     if request == "summary": return report.render_summary("")
     if request.starts_with("summary:"): return report.render_summary(analysis_slice(request, 8, request.len()))
-    if request.starts_with("matrix:"): return report.render_matrix(analysis_slice(request, 7, request.len())) ++ report.render_verdict("compiler-analysis")
-    if request.starts_with("explain:"): return report.render_facts(analysis_explain_request(request)) ++ report.render_verdict("compiler-analysis")
-    if request == "audit:calls": return report.render_verdict("call-contract-audit")
-    if request == "audit:effects": return report.render_verdict("effect-audit")
-    if request == "audit:storage": return report.render_verdict("storage-audit")
-    if request == "audit:pool": return report.render_verdict("pool-audit")
-    if request == "audit:methods": return report.render_verdict("method-registration-audit")
-    if request == "audit:phase": return report.render_verdict("phase-audit")
-    if request == "audit:mir": return report.render_verdict("mir-audit")
-    if request == "audit:returns": return report.render_verdict("return-consistency-audit")
-    if request == "audit:receivers": return report.render_verdict("receiver-audit")
-    if request == "audit:receiver-surface": return report.render_verdict("receiver-surface-audit")
-    if request == "audit:pool-views": return report.render_verdict("pool-view-audit")
-    if request == "audit:contract": return report.render_verdict("contract-audit")
-    if request == "audit:resolution": return report.render_verdict("resolution-audit")
+    if request.starts_with("matrix:"): return report.render_matrix(analysis_slice(request, 7, request.len())) ++ analysis_render_audit_verdict(report, "compiler-analysis")
+    if request.starts_with("explain:"): return report.render_facts(analysis_explain_request(request)) ++ analysis_render_audit_verdict(report, "compiler-analysis")
     if request == "contract": return contract_view_render(report)
-    if request == "audit:codegen": return report.render_verdict("codegen-contract-audit")
-    if request == "audit:trait-tables": return report.render_verdict("trait-table-audit")
-    if request == "audit:all": return report.render_verdict("compiler-analysis-audit")
+    let audit_title = analysis_audit_verdict_title(request)
+    if audit_title.len() > 0: return analysis_render_audit_verdict(report, audit_title)
     if request.starts_with("path:call:"):
         let endpoints = analysis_slice(request, 10, request.len())
         let split = analysis_find_from(endpoints, ":", 0)
@@ -2710,37 +2825,40 @@ fn compiler_analysis_render(report: &AnalysisReport, request: &str) -> str:
     if request.starts_with("lldb:"): return analysis_lldb_recipe(report, analysis_slice(request, 5, request.len()))
     "error: unknown analysis request '" ++ request ++ "'\n"
 
-fn compiler_analysis_run(sema: &Sema, mir_mod: &MirModule, pool: &InternPool, source_path: &str, source_text: &str, request: &str, diagnostics: &DiagnosticList) -> CompilerAnalysisResult:
-    var report = AnalysisReport.init()
-    if request == "select:kind=diagnostic":
-        analysis_collect_diagnostics(report, sema, diagnostics)
-        let diag_text = compiler_analysis_render(report, request)
-        let diag_status = (not report.ok()) as i32
-        return CompilerAnalysisResult { text: diag_text, status: diag_status, needs_codegen: false, codegen_query: "", report }
-    analysis_collect_sema(report, sema, source_path, source_text)
-    // The frontend moved the diagnostics out of Sema. Read the current
-    // owner's list, including when compilation failed before MIR (#1945).
-    analysis_collect_diagnostics(report, sema, diagnostics)
-    analysis_collect_requested_node(report, sema, request, source_path, source_text)
-    analysis_collect_mir(report, mir_mod, sema, pool, source_path, source_text)
-    var text = ""
+fn compiler_analysis_render(report: &AnalysisReport, request: &str) -> str:
+    if request.contains("+"):
+        let parts = List[str].with_capacity(0)
+        for sub in request.split("+"):
+            if sub.len() == 0: continue
+            parts.push(f"=== {sub} ===\n")
+            let rendered = analysis_render_single(report, sub)
+            parts.push(rendered)
+            if rendered.len() > 0 and rendered[rendered.len() - 1] != '\n':
+                parts.push("\n")
+        return parts.join("")
+    analysis_render_single(report, request)
+
+type AnalysisSubResult {
+    status: i32,
+    needs_codegen: bool,
+    codegen_query: str,
+}
+
+fn analysis_execute_subrequest(mut report: AnalysisReport, sema: &Sema, mir_mod: &MirModule, pool: &InternPool, source_path: &str, source_text: &str, request: &str) -> AnalysisSubResult:
     var status: i32 = 0
     var needs_codegen = false
     var codegen_query = ""
-
-    if request == "move-sites":
-        return CompilerAnalysisResult { text: analysis_move_sites(sema, source_path), status: 0, needs_codegen: false, codegen_query: "", report }
-    if request == "seam-sites":
-        return CompilerAnalysisResult { text: analysis_seam_sites(sema, mir_mod, source_path, source_text), status: 0, needs_codegen: false, codegen_query: "", report }
-    if request == "cow":
-        return CompilerAnalysisResult { text: analysis_cow_sites(sema, mir_mod, source_path, source_text), status: 0, needs_codegen: false, codegen_query: "", report }
-    if request.starts_with("explain:origin:"):
-        let eo_target = analysis_slice(request, 15, request.len())
-        return CompilerAnalysisResult { text: analysis_explain_origin(sema, eo_target, source_path), status: 0, needs_codegen: false, codegen_query: "", report }
-    if request.starts_with("explain:effect:"):
-        let ee_target = analysis_slice(request, 15, request.len())
-        return CompilerAnalysisResult { text: analysis_explain_effect(sema, ee_target, source_path), status: 0, needs_codegen: false, codegen_query: "", report }
-    if request.starts_with("matrix:"):
+    if request == "pub-lint" or request == "audit:pub-lint":
+        analysis_record_section(report, "pub-lint", analysis_run_pub_lint(report, sema))
+    else if request == "ceremony-sites":
+        analysis_record_section(report, "ceremony-sites", sema.ceremony_census_text())
+    else if request == "move-sites":
+        analysis_record_section(report, "move-sites", analysis_move_sites(sema, source_path))
+    else if request == "seam-sites":
+        analysis_record_section(report, "seam-sites", analysis_seam_sites(sema, mir_mod, source_path, source_text))
+    else if request == "cow":
+        analysis_record_section(report, "cow", analysis_cow_sites(sema, mir_mod, source_path, source_text))
+    else if request.starts_with("matrix:"):
         let query = analysis_slice(request, 7, request.len())
         if query.contains("name"):
             needs_codegen = true
@@ -2802,12 +2920,58 @@ fn compiler_analysis_run(sema: &Sema, mir_mod: &MirModule, pool: &InternPool, so
     else if request.starts_with("lldb:"):
         if analysis_lldb_recipe(report, analysis_slice(request, 5, request.len())).contains("No facts matched"):
             status = 1
-    else if request != "help" and request != "" and request != "facts" and request != "snapshot" and
-            request != "summary" and not request.starts_with("summary:") and not request.starts_with("select:") and
-            not request.starts_with("explain:") and not request.starts_with("path:call:") and not request.starts_with("closure:call:"):
-        status = 1
+    AnalysisSubResult { status, needs_codegen, codegen_query }
+
+fn compiler_analysis_run(sema: &Sema, mir_mod: &MirModule, pool: &InternPool, source_path: &str, source_text: &str, request: &str, diagnostics: &DiagnosticList) -> CompilerAnalysisResult:
+    var report = AnalysisReport.init()
+    if request == "select:kind=diagnostic":
+        analysis_collect_diagnostics(report, sema, diagnostics)
+        let diag_text = compiler_analysis_render(report, request)
+        let diag_status = (not report.ok()) as i32
+        return CompilerAnalysisResult { text: diag_text, status: diag_status, needs_codegen: false, codegen_query: "", report }
+    if request == "ceremony-sites":
+        return CompilerAnalysisResult { text: sema.ceremony_census_text(), status: 0, needs_codegen: false, codegen_query: "", report }
+    analysis_collect_sema(report, sema, source_path, source_text)
+    // The frontend moved the diagnostics out of Sema. Read the current
+    // owner's list, including when compilation failed before MIR (#1945).
+    analysis_collect_diagnostics(report, sema, diagnostics)
+    analysis_collect_requested_node(report, sema, request, source_path, source_text)
+    analysis_collect_mir(report, mir_mod, sema, pool, source_path, source_text)
+    var text = ""
+    var status: i32 = 0
+    var needs_codegen = false
+    var codegen_query = ""
+
+    if request == "move-sites":
+        return CompilerAnalysisResult { text: analysis_move_sites(sema, source_path), status: 0, needs_codegen: false, codegen_query: "", report }
+    if request == "seam-sites":
+        return CompilerAnalysisResult { text: analysis_seam_sites(sema, mir_mod, source_path, source_text), status: 0, needs_codegen: false, codegen_query: "", report }
+    if request == "cow":
+        return CompilerAnalysisResult { text: analysis_cow_sites(sema, mir_mod, source_path, source_text), status: 0, needs_codegen: false, codegen_query: "", report }
+    if request.starts_with("explain:origin:"):
+        let eo_target = analysis_slice(request, 15, request.len())
+        return CompilerAnalysisResult { text: analysis_explain_origin(sema, eo_target, source_path), status: 0, needs_codegen: false, codegen_query: "", report }
+    if request.starts_with("explain:effect:"):
+        let ee_target = analysis_slice(request, 15, request.len())
+        return CompilerAnalysisResult { text: analysis_explain_effect(sema, ee_target, source_path), status: 0, needs_codegen: false, codegen_query: "", report }
+
+    if request.contains("+"):
+        for sub in request.split("+"):
+            if sub.len() == 0: continue
+            let sub_res = analysis_execute_subrequest(report, sema, mir_mod, pool, source_path, source_text, sub)
+            if sub_res.status != 0: status = 1
+            if sub_res.needs_codegen:
+                needs_codegen = true
+                if codegen_query.len() == 0 or sub_res.codegen_query == "audit":
+                    codegen_query = sub_res.codegen_query
+    else:
+        let sub_res = analysis_execute_subrequest(report, sema, mir_mod, pool, source_path, source_text, request)
+        status = sub_res.status
+        needs_codegen = sub_res.needs_codegen
+        codegen_query = sub_res.codegen_query
+
     text = compiler_analysis_render(report, request)
-    if not report.ok():
+    if not report.ok() or text.starts_with("error: unknown analysis request") or text.contains("\nerror: unknown analysis request"):
         status = 1
     CompilerAnalysisResult { text, status, needs_codegen, codegen_query, report }
 

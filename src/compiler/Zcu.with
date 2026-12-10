@@ -1,9 +1,11 @@
+use compiler.foundation.Ids.Symbol
 use Ast
 use Span
 use compiler.foundation.Ids.FileId
 use InternPool
 use Diagnostic
 use Resolve
+use compiler.PreludeSnapshot
 use Source
 use Sema
 use Mir
@@ -65,6 +67,13 @@ type Zcu {
     // modes and secondary frontend entries keep the legacy order).
     prelude_prefix_decls: i32,
     prelude_prefix_non_use: i32,
+    prelude_iface_merged: bool,
+    prelude_comptime_done: bool,
+    prelude_sema_decls: i32,
+    prelude_sema_nodes: i32,
+    prelude_sema_intact: bool,
+    prelude_sema_snapshot_bytes: str,
+    prelude_resolve_cache: ResolvePreludeCache,
     decl_source_paths: List[str],
     decl_source_file_ids: List[FileId],
     decl_is_c_import: List[i32],   // 0, or 1 + the offset of the importing `use c_import` (Sema.decl_is_c_import)
@@ -131,14 +140,17 @@ type Zcu {
     // files before rewriting explicit `self` parameters; normal compilation
     // keeps this 0 and refuses them.
     allow_legacy_explicit_self: i32,
+    // D278: the retired `u` regex flag is recorded for `with fix-ceremony`
+    // (ceremony_regex_u_paths) instead of refused.
+    allow_retired_regex_u: i32,
     // No-silent-fallbacks guard: set only when compile_source_frontend_mode
     // ran sema to completion. Success verdicts (check_pool) require this
     // POSITIVE evidence — a pipeline that stops before sema must never map
     // to exit 0, whatever state produced the stop.
     frontend_sema_completed: i32,
     prelude_mode: i32,
-    cli_diag_gen_starts: List[i32],
-    cli_diag_gen_ends: List[i32],
+    cli_diag_gen_starts: List[isize],
+    cli_diag_gen_ends: List[isize],
     cli_diag_source_names: List[str],
     cli_diag_source_texts: List[str],
 }
@@ -162,6 +174,13 @@ fn Zcu.init -> Zcu:
         import_conflicts: zcu_new_list_str(),
         prelude_prefix_decls: 0,
         prelude_prefix_non_use: 0,
+        prelude_iface_merged: false,
+        prelude_comptime_done: false,
+        prelude_sema_decls: 0,
+        prelude_sema_nodes: 0,
+        prelude_sema_intact: false,
+        prelude_sema_snapshot_bytes: "",
+        prelude_resolve_cache: ResolvePreludeCache.empty(),
         decl_source_paths: zcu_new_list_str(),
         decl_source_file_ids: [],
         decl_is_c_import: [],
@@ -206,6 +225,7 @@ fn Zcu.init -> Zcu:
         trace_c_import_cache: false,
         analysis_partial_semantics: 0,
         allow_legacy_explicit_self: 0,
+        allow_retired_regex_u: 0,
         frontend_sema_completed: 0,
         prelude_mode: PRELUDE_FULL(),
         cli_diag_gen_starts: [],
@@ -368,7 +388,7 @@ impl Zcu:
         cli_diag_source_names = []
         cli_diag_source_texts = []
 
-    mut fn add_cli_diag_mapping(gen_start: i32, gen_end: i32, source_name: &str, source_text: &str) -> Unit:
+    mut fn add_cli_diag_mapping(gen_start: isize, gen_end: isize, source_name: &str, source_text: &str):
         cli_diag_gen_starts.push(gen_start)
         cli_diag_gen_ends.push(gen_end)
         cli_diag_source_names.push(with_str_clone_ref(source_name))
@@ -401,7 +421,7 @@ impl Zcu:
         if map_idx >= 0:
             let gen_start = cli_diag_gen_starts[map_idx]
             let mapped = Source.from_string(cli_diag_source_names[map_idx], cli_diag_source_texts[map_idx], FileId(0))
-            diag.render_at_offset(mapped, gen_start)
+            diag.render_at_offset(mapped, gen_start as i32)
             return
         // #670: labels can point into other files (e.g. E0921's concurrency
         // evidence in the std prelude); resolve each one against its own file.
@@ -500,6 +520,7 @@ impl Zcu:
         sema.interface_eager = (interface_eager or (bundle_corpus.len() > 0 and not bundle_corpus_is_tree(bundle_corpus))) as i32
         sema.std_fallback_enabled = prelude_mode == PRELUDE_FULL() and not project_config.no_std
         sema.allow_legacy_explicit_self = allow_legacy_explicit_self
+        sema.allow_retired_regex_u = allow_retired_regex_u
         sema
 
     mut fn set_extra_sources(names: List[str], texts: List[str]):
@@ -536,6 +557,13 @@ impl Zcu:
         source_text_file_ids = []
         source_text_names = []
         source_texts = []
+        prelude_iface_merged = false
+        prelude_comptime_done = false
+        prelude_sema_decls = 0
+        prelude_sema_nodes = 0
+        prelude_sema_intact = false
+        prelude_sema_snapshot_bytes = ""
+        prelude_resolve_cache = ResolvePreludeCache.empty()
 
     mut fn reset_for_new_invocation(dir: &str, path: &str, text: &str):
         set_current_source(dir, path, text)
@@ -556,6 +584,11 @@ impl Zcu:
     fn verify_backend_pools(tree: &AstPool):
         if last_sema.pool.symbol_count() > 0: pool.require_same_storage(last_sema.pool, "Zcu.backend_intern")
         if last_sema.ast.decl_count() > 0: last_sema.ast.require_same_storage(tree, "Zcu.backend_ast")
+
+    mut fn take_last_sema() -> Sema:
+        let taken = move self.last_sema
+        last_sema = Sema.placeholder(pool, DiagnosticList.init(), AstPool.new())
+        taken
 
     mut fn sync_from_sema(sema: Sema):
         if zcu_debug_pool_flow_enabled():
@@ -664,7 +697,7 @@ impl Zcu:
             let lib_sym = last_resolved.link_libs[li]
             if lib_sym <= 0:
                 continue
-            let lib_name = with_str_clone_ref(pool.resolve(lib_sym))
+            let lib_name = with_str_clone_ref(pool.resolve(lib_sym as Symbol))
             if lib_name.len() > 0:
                 last_link_lib_names.push(lib_name)
 
@@ -688,7 +721,7 @@ fn zcu_package_key(path: &str) -> str:
     var dir = zcu_parent_dir(path)
     while true:
         let manifest = if dir.len() == 0: "with.toml" else: dir ++ "/with.toml"
-        if resolve_file_exists(manifest): return if dir.len() == 0: "." else: dir
+        if resolve_file_exists(manifest): return if dir.len() == 0: "." else: runtime_path_normalize(dir)
         if dir.len() == 0 or dir == "/": break
         dir = zcu_parent_dir(dir)
     "<program>"

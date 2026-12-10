@@ -28,9 +28,11 @@ Guardrails:
   receiver.
 - A free function that already accepts the sequence directly keeps receiving
   the sequence (no accidental coercion).
-- Phase 1 enables user-defined sequence stages; it does not yet retire
-  `std_iter_adapter_fn` (so a user's own `count` or `sorted` for a `List` still
-  loses to the library's Step 2 lookup until Phase 2, #3747).
+- Phase 2 (#3747, amended): an ordinary library author gets the exact same
+  mechanism `std` uses — a constrained trait extension (`extend[T] Iter[T]:`,
+  §9.5 / §11.4) — resolved at §9.6 Step 2 for both `.` and `|>` (with §18.2
+  scope-tier precedence so a local or explicitly imported extension outranks
+  prelude). A free function still loses to a method, as it does at Step 1.
 
 ### 2. Library naming rule for collection mutators vs sequence stages
 
@@ -40,12 +42,17 @@ Guardrails:
    `sorted_by`, `reversed`, `shuffled`).
 2. When an operation exists only one way, it takes the plain verb (`map`,
    `filter`, `take`, `dedup`, `push`, `insert`, `remove`).
-3. A stage that does not mutate may still consume. It may use up an owned
-   iterator or reuse storage nothing else can see. The promise is that it
-   never changes a collection it only observes.
+3. A stage that does not mutate consumes only an owned iterator (never
+   implicitly consuming a collection, even a temporary — D273 Stage C). The
+   promise is that it never changes a collection it only observes; when its
+   observing result produces an owned `List[T]` (`T: Copy` via `Materialized`),
+   the compiler may reuse a dying uniquely owned temporary's buffer in place as
+   a semantics-preserving MIR optimization without changing type checking.
 4. `:seq-overlap-check` enforces the safety half mechanically.
-5. `sorted`, `sorted_by`, `reversed`, and `shuffled` must reuse a uniquely
-   owned temporary `List` buffer in place without allocating an extra copy.
+5. For `Copy`-element lists (where observing iteration yields an owned
+   `List[T]` via `Materialized`), `sorted`, `sorted_by`, `sorted_with`,
+   `reversed`, and `shuffled` reuse a uniquely owned temporary `List` buffer in
+   place via MIR optimization without allocating an extra element buffer.
 
 ## Why
 
@@ -73,9 +80,10 @@ Guardrails:
 
 ## Follow-ups (separate briefs, not blocking)
 
-- **#3747 (Phase 2):** Delete `std_iter_adapter_fn` so stdlib iterator stages
-  are ordinary functions with tests proving identical resolution before and
-  after.
+- **#3747 (Phase 2, amended):** Delete `std_iter_adapter_fn` and move stdlib
+  iterator stages into ordinary `extend[T] Iter[T]:` blocks (§9.5, §11.4) so
+  `std` and ordinary library authors share the exact same Step 2 mechanism for
+  both `.` and `|>`, with tests proving identical resolution before and after.
 - **D139 and `_views` twins (high priority):** Unify value-type `Iter[&T]` vs
   `Iter[T]` for user generic stages without conflating `T` and `&T` for
   resources (D111).
@@ -84,7 +92,11 @@ Guardrails:
 
 ## What would reopen this
 
-- If Phase 2 (#3747) shows that general trait default methods / free-function
-  resolution cannot preserve existing `.` and `|>` call resolution cleanly.
+- If Phase 2 (#3747) shows that constrained trait extensions (`extend[T]
+  Iter[T]:`) cannot preserve existing `.` and `|>` call resolution cleanly.
 - If a concrete ambiguity case in free-function resolution requires refining
   Step 4's precedence or diagnostic rules.
+
+## Amendment (2026-12-06, D273 — Stage C / C.1)
+
+**Amends §1 Guardrail 1 ("Applies only in `|>`, never in ordinary call syntax `f(xs, a)`") and §9.6 Step 4:** Under Stage C (D273, §13.5, §9.6), observing iteration via `(&arg).into_iter()` is no longer restricted to the piped value of `|>` or to Sema's hardcoded list (`zip`, `chain`, `zip_with`). It now applies uniformly to **any `Iter`-constrained generic parameter position of any call** — free functions (`merge(xs, ys)`), inherent/trait methods, constrained trait extensions (`extend[T] Iter[T]: move fn interleave[R: Iter[T]](other: R)`), and pipelines (`xs |> stage(ys)`) — whenever direct call applicability fails and the argument's shared view `&Arg` implements `IntoIter`. Parameters without an `Iter` bound (including `IntoIter`-bounded parameters such as `await_all` or `drain`) are unaffected, and consuming `impl IntoIter for Self` is never selected implicitly. See `2026-12-06-D273-into-iter-and-observing-iteration.md`.

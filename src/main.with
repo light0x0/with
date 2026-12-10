@@ -1,5 +1,6 @@
 // CLI entry point for With compiler.
 
+use compiler.foundation.Ids.Symbol
 use compiler.SourceExt
 use Lexer
 use Token
@@ -12,6 +13,7 @@ use Diagnostic
 use Source
 use Sema
 use ComptimeEval
+use ComptimeWorkspaceNative
 use ComptimeValue
 use ConanClient
 use LockFile
@@ -56,6 +58,8 @@ use compiler.ProjectConfig
 use compiler.Compilation.Config
 use Archive
 use compiler.Link
+use compiler.LinkCommand
+use compiler.PackageBundles
 use std.crypto.sha256.sha256_hash_str
 use std.crypto.sha256.sha256_hex
 use MirCore
@@ -119,14 +123,15 @@ type CliOneLiner {
     post_parts: List[str],   // … and once after it
     files: List[str],        // §18.5b (#958): the input files of a `-n`/`-p` loop, in order; stdin when none
     in_place: bool,          // `-i`: `-p` writes each file back
+    lossy: bool,             // `--lossy`: replace invalid UTF-8 bytes with U+FFFD instead of exiting 1
     args: List[str],
     opt_level: i32,
 }
 
 type CliSyntheticSource {
     source: str,
-    gen_starts: List[i32],
-    gen_ends: List[i32],
+    gen_starts: List[isize],
+    gen_ends: List[isize],
     source_names: List[str],
     source_texts: List[str],
 }
@@ -290,7 +295,7 @@ fn cli_value_or_prefix(argc: i32, flag: &str, prefix: &str) -> str:
 // Every flag the driver reads, for any command (#2198). A flag is known by
 // its name, the part before any `=`.
 fn cli_known_flags() -> List[str]:
-    ["--abi-sha", "--alloc", "--baseline", "--binary", "--bundle-corpus", "--bundle-fingerprint", "--c-export-functions", "--c-export", "--c-sysroot", "--c-target", "--ceremony-census", "--check", "--contains", "--contract", "--convert-goto-to-structured", "--debug-alloc-filter", "--debug-alloc", "--deterministic", "--diff", "--dry-run", "--dump-abi", "--dump-ast", "--dump-async-mir", "--dump-drop-plan", "--dump-drop-state", "--dump-mir", "--dump-place-map", "--dump-project-info", "--dump-resolved", "--dump-tokens", "--dump-typed", "--emit-all", "--emit-bundle-interface", "--emit-bundle-manifest", "--emit-c", "--emit-contracts", "--emit-obj", "--exclude", "--exit-code", "--explain-mir-origin", "--explain", "--facade", "--facts", "--fail-fast", "--filter", "--force-reinstall", "--force", "--freestanding", "--from-source", "--generation", "--gir", "--graph", "--help", "--ir-roundtrip", "--keep-binary", "--lib", "--link-bundle", "--link-object", "--macro-prefix-map", "--max-width", "--migrate-one", "--name", "--no-c-export", "--no-deps", "--no-prelude", "--no-runtime", "--no-std", "--open", "--out", "--output", "--overflow", "--prefer-brace", "--prefer-colon", "--prefer-curly", "--prelude", "--quiet", "--refuse-module-rounds", "--release", "--runtime-generation", "--self-id", "--sema-body-order-reverse", "--shared-defs", "--shared-fragment", "--stats", "--strict-effects", "--target", "--test", "--trace-alloc", "--trace-cleanup-edge", "--trace-ownership", "--trace-place", "--validate-all", "--validate-only", "--validate-ownership", "--verbose", "--version", "--width-slice", "-D", "-e", "-f", "-g0", "-h", "-I", "-include", "-l", "-n", "-o", "-O0", "-O1", "-O2", "-O3", "-p", "-q", "-v", "-w"]
+    ["--abi-sha", "--alloc", "--baseline", "--binary", "--bundle-corpus", "--bundle-fingerprint", "--c-export-functions", "--c-export", "--c-sysroot", "--c-target", "--ceremony-census", "--check", "--contains", "--contract", "--convert-goto-to-structured", "--debug-alloc-filter", "--debug-alloc", "--deterministic", "--diff", "--dry-run", "--dump-abi", "--dump-ast", "--dump-async-mir", "--dump-drop-plan", "--dump-drop-state", "--dump-mir", "--dump-place-map", "--dump-project-info", "--dump-resolved", "--dump-tokens", "--dump-typed", "--emit-all", "--emit-bundle-interface", "--emit-bundle-manifest", "--emit-c", "--emit-contracts", "--emit-obj", "--exclude", "--exit-code", "--explain-mir-origin", "--explain", "--facade", "--facts", "--fail-fast", "--filter", "--force-reinstall", "--force", "--freestanding", "--from-source", "--generation", "--gir", "--graph", "--help", "--install-system-packages", "--ir-roundtrip", "--keep-binary", "--lib", "--link-bundle", "--link-object", "--macro-prefix-map", "--max-width", "--migrate-one", "--name", "--no-c-export", "--no-deps", "--no-prelude", "--no-runtime", "--no-std", "--open", "--out", "--output", "--overflow", "--prefer-brace", "--prefer-colon", "--prefer-curly", "--prelude", "--quiet", "--refuse-module-rounds", "--release", "--runtime-generation", "--self-id", "--sema-body-order-reverse", "--shared-defs", "--shared-fragment", "--stats", "--strict-effects", "--target", "--test", "--trace-alloc", "--trace-cleanup-edge", "--trace-ownership", "--trace-place", "--validate-all", "--validate-only", "--validate-ownership", "--verbose", "--version", "--width-slice", "-D", "-e", "-f", "-g0", "-h", "-I", "-include", "-l", "-n", "-o", "-O0", "-O1", "-O2", "-O3", "-p", "-q", "-v", "-w"]
 
 // The first argument that looks like a flag and names none the driver
 // knows, or "". A flag's value (`-o out`, `--target x`) is skipped.
@@ -337,8 +342,10 @@ fn cli_apply_c_sysroot(argc: i32) -> bool:
         with_eprint("error: --c-sysroot " ++ c_sysroot ++ " is not a directory")
         return false
     var triple = driver_first_flag_value(argc, "--c-target")
+    let explicit_triple = triple.len() > 0
     if triple.len() == 0: triple = target_spec_llvm_triple()
     if triple.len() == 0: triple = target_spec_kind_llvm_triple(target_spec_host_kind())
+    if not explicit_triple: triple = ci_c_model_triple_for_sysroot(triple, c_sysroot)
     ci_set_c_model(triple, c_sysroot)
     true
 
@@ -491,18 +498,63 @@ fn run_contract_command(argc: i32, comp: Compilation) -> i32:
     print(f"{function}: {line}")
     0
 
+fn cli_analysis_wants_ceremony_sites(request: &str) -> bool:
+    if request == "ceremony-sites": return true
+    if not request.contains("+"): return false
+    for sub in request.split("+"):
+        if sub == "ceremony-sites": return true
+    false
+
+// When a request asks for `ceremony-sites` (alone or combined with `audit:all`
+// / `pub-lint`), snapshot `sema.ceremony_census_text()` immediately after Sema
+// (before MIR lowering checks deferred generic Drop specializations) so the
+// sites match `with check --ceremony-census` byte-for-byte in one pass.
+fn run_analyze_request(mut comp: Compilation, source: &str, request: &str) -> CompilerAnalysisResult:
+    if not cli_analysis_wants_ceremony_sites(request) or request.starts_with("after-mir:"):
+        return comp.analyze_file(source, request)
+    comp.zcu.analysis_partial_semantics = 1
+    let pool = comp.compile_entry_file(source)
+    if pool.decl_count() == 0:
+        return CompilerAnalysisResult { text: "error: analysis compilation failed\n", status: 1, needs_codegen: false, codegen_query: "", report: AnalysisReport.init() }
+    let pre_mir_ceremony = comp.zcu.last_sema.ceremony_census_text()
+    if request == "ceremony-sites":
+        return CompilerAnalysisResult { text: pre_mir_ceremony, status: 0, needs_codegen: false, codegen_query: "", report: AnalysisReport.init() }
+    comp.require_active_pool(pool)
+    let active = pool
+    comp.run_mir_lower(active)
+    if comp.zcu.last_mir_module.body_count() == 0:
+        return CompilerAnalysisResult { text: "error: analysis produced no MIR\n", status: 1, needs_codegen: false, codegen_query: "", report: AnalysisReport.init() }
+    var result = compiler_analysis_run(comp.zcu.last_sema, comp.zcu.last_mir_module, comp.zcu.pool, comp.zcu.current_source_path, comp.zcu.current_source_text, request, comp.zcu.diagnostics)
+    analysis_record_section(result.report, "ceremony-sites", pre_mir_ceremony)
+    if result.needs_codegen:
+        let backend = comp.zcu.analyze_codegen_backend(active, comp.config.opt_level, result.codegen_query)
+        result.report.merge(backend.report)
+        if backend.status != 0:
+            result.status = 1
+    result.text = compiler_analysis_render(result.report, request)
+    result
+
+fn cli_analysis_flag_takes_value(arg: &str) -> bool:
+    arg == "--target" or arg == "--link-bundle" or arg == "--prelude" or arg == "--c-sysroot" or arg == "--overflow" or arg == "-o" or arg == "--output"
+
 fn cli_analysis_request(argc: i32, source: &str) -> str:
     var found_source = false
+    let requests = List[str].with_capacity(0)
     var i = 2
     while i < argc:
         let arg = with_arg_at(i)
         if found_source:
+            if cli_analysis_flag_takes_value(arg):
+                i = i + 2
+                continue
             if arg.len() > 0 and arg[0] != 45:
-                return arg
+                requests.push(arg)
         else if arg == source:
             found_source = true
         i = i + 1
-    "facts"
+    if requests.len() == 0:
+        return "facts"
+    requests.join("+")
 
 fn parse_cli_options(argc: i32):
     let opts = cli_options_default()
@@ -541,6 +593,7 @@ fn cli_one_liner_default(argc: i32) -> CliOneLiner:
         post_parts: [],
         files: [],
         in_place: false,
+        lossy: false,
         args: [],
         opt_level: cli_default_opt_level(argc),
     }
@@ -571,6 +624,7 @@ fn cli_one_liner_known_flag(arg: &str):
     arg == "--release" or arg == "--alloc" or arg == "--no-std" or
     arg == "--no-runtime" or arg == "--freestanding" or arg == "--no-prelude" or
     arg == "--debug-alloc" or arg == "--trace-alloc" or
+    arg == "--lossy" or
     arg == "-g0" or arg == "-h" or arg == "--help"
 
 fn cli_one_liner_scan(argc: i32) -> CliOneLiner:
@@ -590,9 +644,10 @@ fn cli_one_liner_scan(argc: i32) -> CliOneLiner:
         let mode = cli_one_liner_mode_for_flag(arg)
         if mode != CliOneLinerMode.None:
             result.seen = true
-            // `-p -i CODE`: sed's spelling. `-i` is never code.
-            if i + 1 < argc and with_arg_at(i + 1) == "-i":
-                result.in_place = true
+            // `-p -i CODE` or `-n --lossy CODE`: flags are never code.
+            while i + 1 < argc and (with_arg_at(i + 1) == "-i" or with_arg_at(i + 1) == "--lossy"):
+                if with_arg_at(i + 1) == "-i": result.in_place = true
+                else: result.lossy = true
                 i = i + 1
             if i + 1 >= argc:
                 result.ok = false
@@ -627,6 +682,10 @@ fn cli_one_liner_scan(argc: i32) -> CliOneLiner:
             continue
         if arg == "-i":
             result.in_place = true
+            i = i + 1
+            continue
+        if arg == "--lossy":
+            result.lossy = true
             i = i + 1
             continue
         if arg == "-O0":
@@ -788,9 +847,9 @@ fn c_header_guard_for(h_path: &str):
     while j < h_path.len():
         let c = h_path[j]
         if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
-            g.push_byte(c as u8)
+            g.push_str(h_path.slice(j, j + 1))
         else:
-            g.push_byte(95 as u8)
+            g.push_str("_")
         j = j + 1
     g.push_str("_")
     g.to_str()
@@ -831,9 +890,9 @@ fn cli_synthetic_source_new -> CliSyntheticSource:
         source_texts: [],
     }
 
-fn cli_synthetic_add_mapping(syn: CliSyntheticSource, start: i32, text: &str, source_name: &str):
+fn cli_synthetic_add_mapping(syn: CliSyntheticSource, start: isize, text: &str, source_name: &str):
     syn.gen_starts.push(start)
-    syn.gen_ends.push((start + text.len() + 1) as i32)
+    syn.gen_ends.push(start + text.len() + 1)
     syn.source_names.push(with_str_clone_ref(source_name))
     syn.source_texts.push(with_str_clone_ref(text))
     syn
@@ -841,7 +900,7 @@ fn cli_synthetic_add_mapping(syn: CliSyntheticSource, start: i32, text: &str, so
 // One code part on a line of its own, mapped back to the argument it came
 // from so a diagnostic points at the user's text (§18.5b.7).
 fn cli_append_mapped(syn: CliSyntheticSource, mut source: StringBuilder, text: &str, name: &str):
-    let start = source.len() as i32
+    let start = source.len()
     source.push_str(text)
     source.push_str("\n")
     cli_synthetic_add_mapping(syn, start, text, name)
@@ -866,9 +925,11 @@ fn cli_build_synthetic_source(one: &CliOneLiner) -> CliSyntheticSource:
     source.push_str("use std.task\n")
     source.push_str("use std.thread\n")
     source.push_str("use std.builtins\n")
-    // §18.5b (#958): a loop over input files reads them, and stops on one
-    // it cannot read.
-    if one.files.len() > 0: source.push_str("use std.fs\nuse std.process\n")
+    // §18.5b (#958): a loop over input files reads them, and strict UTF-8
+    // validation exits 1 cleanly on invalid bytes without a panic backtrace.
+    if one.files.len() > 0: source.push_str("use std.fs\n")
+    if one.files.len() > 0 or one.mode == CliOneLinerMode.Lines or one.mode == CliOneLinerMode.Print:
+        source.push_str("use std.process\n")
     source.push_str("\n")
     source.push_str(cli_build_args_binding(one.args))
     if one.mode == CliOneLinerMode.Eval:
@@ -893,7 +954,7 @@ fn cli_build_synthetic_source(one: &CliOneLiner) -> CliSyntheticSource:
         let use_len = cli_leading_use_len(rewritten)
         if use_len > 0:
             let uses = rewritten.slice(0, use_len)
-            let start = source.len() as i32
+            let start = source.len()
             source.push_str(uses)
             source.push_str("\n")
             syn = cli_synthetic_add_mapping(syn, start, uses, f"<cli {flag} #{i + 1}>")
@@ -920,14 +981,26 @@ fn cli_build_synthetic_source(one: &CliOneLiner) -> CliSyntheticSource:
         source.push_str("var __file_index = 0\n")
         source.push_str("for __file in __files {\n")
         source.push_str("__file_index = __file_index + 1\n")
-        source.push_str("let __read = read_file(__file)\n")
+        source.push_str("let __read = read_bytes(__file)\n")
         source.push_str("if __read.is_err() {\neprint(\"with: cannot read \" ++ __file)\nexit_code(2)\n}\n")
-        source.push_str("let __text = __read.unwrap()\n")
-        source.push_str("let __lines = lines(__text)\n")
+        source.push_str("let __raw = __read.unwrap()\n")
+        source.push_str("let __had_nl = __raw.len() > 0 and __raw[__raw.len() - 1] == 10u8\n")
+        if one.lossy:
+            source.push_str("let __lines = lines(str.from_utf8_lossy(__raw))\n")
+        else:
+            source.push_str("let __raw_lines: List[List[u8]] = []\n")
+            source.push_str("var __rs: i64 = 0\nvar __ri: i64 = 0\nlet __rn = __raw.len()\n")
+            source.push_str("while __ri < __rn {\nif __raw[__ri] == 10u8 {\nlet __re = if __ri > __rs and __raw[__ri - 1] == 13u8: __ri - 1 else: __ri\nvar __rl: List[u8] = List[u8].with_capacity(__re - __rs)\nvar __rj = __rs\nwhile __rj < __re {\n__rl.push(__raw[__rj])\n__rj = __rj + 1\n}\n__raw_lines.push(__rl)\n__rs = __ri + 1\n}\n__ri = __ri + 1\n}\n")
+            source.push_str("if __rs < __rn {\nlet __re = if __rn > __rs and __raw[__rn - 1] == 13u8: __rn - 1 else: __rn\nvar __rl: List[u8] = List[u8].with_capacity(__re - __rs)\nvar __rj = __rs\nwhile __rj < __re {\n__rl.push(__raw[__rj])\n__rj = __rj + 1\n}\n__raw_lines.push(__rl)\n}\n")
+            source.push_str("let __lines: List[str] = []\nvar __ln: i64 = 0\nfor __rl in __raw_lines {\n__ln = __ln + 1\nlet __dec = str.from_utf8(__rl)\nif __dec.is_err() {\neprint(f\"error: invalid UTF-8 on line {__ln} (use --lossy to replace invalid bytes)\")\nexit_code(1)\n}\n__lines.push(__dec.unwrap())\n}\n")
         source.push_str("var __fnr: i64 = 0\n")
         if one.in_place: source.push_str("let __out = []\n")
     else:
-        source.push_str("let __lines = stdin.lines()\n")
+        if one.lossy:
+            source.push_str("let __lines = stdin.lines_lossy()\n")
+        else:
+            source.push_str("let __raw_lines = stdin.lines_bytes()\n")
+            source.push_str("let __lines: List[str] = []\nvar __ln: i64 = 0\nfor __rl in __raw_lines {\n__ln = __ln + 1\nlet __dec = str.from_utf8(__rl)\nif __dec.is_err() {\neprint(f\"error: invalid UTF-8 on line {__ln} (use --lossy to replace invalid bytes)\")\nexit_code(1)\n}\n__lines.push(__dec.unwrap())\n}\n")
     source.push_str(if lines_mode: "for line in __lines {\n" else: "for __line in __lines {\n")
     source.push_str("nr = nr + 1\n")
     if from_files: source.push_str("__fnr = __fnr + 1\n")
@@ -936,7 +1009,7 @@ fn cli_build_synthetic_source(one: &CliOneLiner) -> CliSyntheticSource:
     if wants_last: source.push_str(if from_files: "let last = __file_index == __files.len() and __fnr == __lines.len()\n" else: "let last = nr == __lines.len()\n")
     if not lines_mode: source.push_str("var line = __line.clone()\n")
     for i in 0..rewritten_parts.len():
-        let start = source.len() as i32
+        let start = source.len()
         source.push_str(cli_blank_prefix(rewritten_parts[i], use_lens[i]))
         source.push_str("\n")
         syn = cli_synthetic_add_mapping(syn, start, rewritten_parts[i], f"<cli {flag} #{i + 1}>")
@@ -948,7 +1021,7 @@ fn cli_build_synthetic_source(one: &CliOneLiner) -> CliSyntheticSource:
         // ended without a newline still does.
         if one.in_place:
             source.push_str("let __tmp = __file ++ \".with-tmp\"\n")
-            source.push_str("if write_file(__tmp, __out.join(\"\\n\") ++ (if __text.ends_with(\"\\n\"): \"\\n\" else: \"\")) != 0 or rename_file(__tmp, __file) != 0 {\neprint(\"with: cannot write \" ++ __file)\nexit_code(2)\n}\n")
+            source.push_str("if write_file(__tmp, __out.join(\"\\n\") ++ (if __had_nl: \"\\n\" else: \"\")).is_err() or rename_file(__tmp, __file).is_err() {\neprint(\"with: cannot write \" ++ __file)\nexit_code(2)\n}\n")
         source.push_str("}\n")
     // §18.5b (#957): code that runs once after the loop.
     for part in one.post_parts:
@@ -966,13 +1039,14 @@ fn cli_parts_name(parts: &List[str], word: &str) -> bool:
 // Whether `code` names the identifier `word`: the word with no identifier
 // character on either side.
 fn cli_code_names(code: &str, word: &str) -> bool:
-    var at = 0
+    var at: isize = 0
     while at + word.len() <= code.len():
-        if code.slice(at, at + word.len()) == word:
-            let before = at == 0 or not cli_ident_byte(code[at - 1])
-            let after = at + word.len() == code.len() or not cli_ident_byte(code[at + word.len()])
-            if before and after: return true
-        at += 1
+        let hit = code.find(word, at)
+        if hit < 0: return false
+        let before = hit == 0 or not cli_ident_byte(code[hit - 1])
+        let after = hit + word.len() == code.len() or not cli_ident_byte(code[hit + word.len()])
+        if before and after: return true
+        at = hit + 1
     false
 
 fn cli_ident_byte(b: u8) -> bool: (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
@@ -1267,13 +1341,19 @@ fn run_cli(full_argc: i32) -> i32:
             return 1
         return 0
     if cli_command(argc) == "__workspace-compile":
-        // D24 (#729): child entry for one process-isolated workspace compile.
-        return comptime_workspace_compile_subprocess(with_arg_at(2), with_arg_at(3))
+        // D24 (#729, #921 C2): child entry for one process-isolated workspace
+        // compile, prelink, or link step.
+        let a2 = with_arg_at(2)
+        let a3 = with_arg_at(3)
+        let a4 = if argc > 4: with_arg_at(4) else: ""
+        if not comptime_workspace_compile_subprocess_args(a2, a3, a4):
+            return 1
+        return 0
     if cli_command(argc) == "analyze":
         if source == "":
             with_eprint("error: 'analyze' requires a source file argument")
             return 1
-        let comp = Compilation.init()
+        var comp = Compilation.init()
         comp.configure(opt_level, no_std, alloc_mode, runtime_available)
         comp.set_prelude_mode(prelude_mode)
         comp.set_overflow_mode(driver_internal_overflow_mode())
@@ -1284,7 +1364,8 @@ fn run_cli(full_argc: i32) -> i32:
         comp.set_target_kind(analysis_target.kind)
         if not cli_apply_c_sysroot(argc): return 1
         comp.set_link_bundles(driver_link_bundle_args(argc))
-        let result = comp.analyze_file(source, cli_analysis_request(argc, source))
+        let req = cli_analysis_request(argc, source)
+        let result = run_analyze_request(comp, source, req)
         with_write(result.text)
         return result.status
     if cli_command(argc) == "contract":
@@ -1483,6 +1564,7 @@ fn run_cli(full_argc: i32) -> i32:
 fn main -> Unit:
     with_raise_stack_limit()
     with_install_interrupt_handlers()
+    comptime_workspace_native_register()
     let argc = with_arg_count()
     if argc < 2:
         with_eprint("error: REPL not yet available")
@@ -2100,12 +2182,11 @@ fn build_runner_link_root(root: &str) -> str:
     for i in 0..dirs.len():
         let dir = resolve_join(root, dirs[i])
         if with_fs_file_exists(dir ++ "/cimport_stubs.o") == 0: continue
-        // The link's own tests for a root it is named (#1899), and for the
-        // bridge the runner links: build.with reaches the compiler's modules,
-        // so the root's producer must be this generation — runtime objects
-        // that merely match the embedded ones (a seed's out/bootstrap-lib
-        // under a stage2 of the same rt/) do not carry its bridge.
-        if link_stage_named_runtime_root_is_this_generation(dir) and link_stage_runtime_root_links_bridge(dir): return dir
+        // The link's own test for a root it is named (#1899). build.with does
+        // not link the LLVM/Clang bridges, so any runtime root of this
+        // generation (including one matching this compiler's embedded runtime
+        // byte for byte) is valid for the action runner (#921).
+        if link_stage_named_runtime_root_is_this_generation(dir): return dir
     ""
 
 // A project with no runtime directory at all links its runner from the
@@ -3524,6 +3605,7 @@ unsafe fn run_build_graph(root: &str, cfg: &ProjectConfig, graph: &BuildGraph, a
                 // target even when fresh".
                 build_action_clear_worker_env_for_children()
                 build_test_clear_worker_env_for_children()
+                test_pool_prewarm_caches(root, target, test_compiler, test_files)
                 let test_rc = build_graph_run_external_test_files(root, target, test_compiler, test_files)
                 if test_rc != 0:
                     with_eprint("error: build.with test target failed: " ++ target.name)
@@ -4284,7 +4366,8 @@ fn run_run_command(source_file: &str, selected_target_hint: &str, opt_level: i32
     // dropped here and the program compiled from the package's source
     // without a word. Only the driver's own arguments count: what follows
     // the source is the program's.
-    comp.set_link_bundles(driver_link_bundle_args(cli_driver_argc(with_arg_count())))
+    let run_driver_argc = cli_driver_argc(with_arg_count())
+    comp.set_link_bundles(driver_link_bundle_args(run_driver_argc))
     // The binary, its object and the object's nm report live in a directory
     // of this invocation's own (#1374). Named by the source alone
     // (out/<stem>, out/<stem>.o, out/<stem>.o.undef), two `with run`s of one
@@ -4631,7 +4714,7 @@ fn discover_test_functions(text: &str) -> TestDiscovery:
         let decl = pool.get_decl(di)
         if pool.kind(decl) != NodeKind.NK_FN_DECL:
             continue
-        let fn_name = intern.resolve(pool.get_data0(decl))
+        let fn_name = intern.resolve(pool.get_data0(decl) as Symbol)
         if fn_name == "main":
             has_main = true
         if fn_name.starts_with("test_"):
@@ -4661,7 +4744,7 @@ fn discover_bench_functions(text: &str) -> BenchDiscovery:
         let decl = pool.get_decl(di)
         if pool.kind(decl) != NodeKind.NK_FN_DECL:
             continue
-        let fn_name = intern.resolve(pool.get_data0(decl))
+        let fn_name = intern.resolve(pool.get_data0(decl) as Symbol)
         if fn_name == "main":
             has_main = true
         if fn_name.starts_with("bench_"):
@@ -4846,7 +4929,7 @@ fn parse_test_directives_for_target(target: &str) -> TestDirectives:
             ch = text[i]
         if ch == 10:
             var line = text.slice(start, i)
-            if line.len() > 0 and line[line.len() as i64 - 1] == 13:
+            if line.len() > 0 and line[line.len() - 1] == 13:
                 line = line.slice(0, line.len() - 1)
             if line.starts_with(expect_stdout_prefix):
                 result.expect_stdout.push(line.slice(expect_stdout_prefix.len(), line.len()))
@@ -4997,7 +5080,7 @@ fn test_orphan_directive_error(text: &str, from: i32, line_no: i32) -> str:
         if i == text_len or text[i] == 10:
             if start < i:
                 var line = text.slice(start, i)
-                if line.len() > 0 and line[line.len() as i64 - 1] == 13:
+                if line.len() > 0 and line[line.len() - 1] == 13:
                     line = line.slice(0, line.len() - 1)
                 if test_directive_line_is_known(line):
                     return f"directive on line {n} is below the directive header, which ends at the first line that is not `//!`; move it up: {line}"
@@ -5217,7 +5300,7 @@ fn split_nonempty_lines(text: &str):
             ch = text[i]
         if ch == 10:
             var line = text.slice(start, i)
-            if line.len() > 0 and line[line.len() as i64 - 1] == 13:
+            if line.len() > 0 and line[line.len() - 1] == 13:
                 line = line.slice(0, line.len() - 1)
             if line.len() > 0:
                 lines.push(line)
@@ -5674,8 +5757,112 @@ fn run_test_command(argc: i32, opt_level: i32, no_std: bool, alloc_mode: bool, r
         let lane = empty_build_graph_target()
         lane.name = "with-test"
         lane.args = test_command_pass_through_args(argc)
-        return build_graph_run_test_files_pool(test_command_root(), lane, test_running_compiler_path(), files, true)
+        let root = test_command_root()
+        let compiler = test_running_compiler_path()
+        test_pool_prewarm_caches(root, lane, compiler, files)
+        return build_graph_run_test_files_pool(root, lane, compiler, files, true)
     run_test_file(files[0], opt_level, no_std, alloc_mode, runtime_available, prelude_mode, debug_info, verbose, quiet, keep_binary, filter)
+
+fn test_pool_target_disables_std(target: &BuildGraphTarget) -> bool:
+    for arg in target.args:
+        if arg == "--no-std" or arg == "--freestanding" or arg == "--no-prelude":
+            return true
+    false
+
+// Fast scan of a batch of test files for cohesive #3401 Step 6 `stdpkg`
+// modules they import, returning one canonical dotted module path per unique
+// `stdpkg` unit so a single pre-warm check populates every unit once before
+// parallel workers spawn.
+fn test_pool_collect_warmup_std_modules(test_files: &List[str]) -> List[str]:
+    let seen_units = List[str].with_capacity(0)
+    let modules = List[str].with_capacity(0)
+    for path in test_files:
+        let text = with_fs_read_file(path)
+        if text.len() == 0 or not text.contains("use std."): continue
+        for raw_line in text.split("\n"):
+            let line = raw_line.trim()
+            if not line.starts_with("use std."): continue
+            let rest = line.slice(4, line.len()).trim()
+            var end: i64 = 0
+            while end < rest.len():
+                let ch = rest[end]
+                if ch == ' ' or ch == '\t' or ch == '{' or ch == ';' or ch == '\r':
+                    break
+                end = end + 1
+            var dotted = rest.slice(0, end)
+            if dotted.ends_with("."):
+                dotted = dotted.slice(0, dotted.len() - 1)
+            if dotted.starts_with("std.engines.") or dotted == "std.prelude" or dotted == "std.libc" or dotted == "std.build":
+                continue
+            let rel = pkg_bundle_resolve_std_use(dotted)
+            if rel.len() == 0: continue
+            let unit = pkg_bundle_std_unit_for_rel(rel)
+            if unit.len() == 0 or seen_units.contains(unit): continue
+            seen_units.push(with_str_clone_ref(unit))
+            let files = pkg_bundle_std_unit_files(unit)
+            if files.len() > 0:
+                let mod_dotted = pkg_bundle_module_dotted_from_rel(files[0])
+                if mod_dotted.len() > 0 and not modules.contains(mod_dotted):
+                    modules.push(mod_dotted)
+    pkg_bundle_sort_strings(modules)
+
+// Pre-warm the #682 prelude snapshot and any #3401 Step 6 `stdpkg` bundles
+// referenced by a parallel test batch ONCE before spawning N workers, so all
+// workers share the warm caches instead of racing on a cold start.
+fn test_pool_prewarm_caches(root: &str, target: &BuildGraphTarget, compiler_path: &str, test_files: &List[str]):
+    if test_files.len() <= 1 or compiler_path.len() == 0:
+        return
+    if test_pool_target_disables_std(target):
+        return
+    let no_snap = with_getenv_str("WITH_NO_PRELUDE_SNAPSHOT").len() > 0 or with_getenv_str("WITH_NO_BUILD_CACHE").len() > 0
+    let no_pkg = with_getenv_str("WITH_NO_PACKAGE_BUNDLES") == "1"
+    if no_snap and no_pkg:
+        return
+    // Skip pre-warming when 0 or 1 files actually need to run (all other
+    // files already have cached PASS verdicts under this compiler).
+    let compiler_fp = build_cache_test_compiler_fingerprint(compiler_path)
+    let argv_shape = build_graph_argv_append(build_graph_append_test_args(build_graph_argv_append("", "test"), target), "--quiet")
+    let prior = build_cache_load_test_verdicts(root, compiler_fp, target.name)
+    let uncached_files = List[str].with_capacity(0)
+    for test_file in test_files:
+        let key = build_cache_test_verdict_key(root, target, compiler_fp, argv_shape, test_file)
+        if not prior.contains(key):
+            uncached_files.push(with_str_clone_ref(test_file))
+    if uncached_files.len() <= 1:
+        return
+    build_graph_ensure_prelude_snapshot_dir(root)
+    let std_mods = if no_pkg: List[str].with_capacity(0) else: test_pool_collect_warmup_std_modules(uncached_files)
+    let tmp_dir = resolve_join(root, "out/tmp")
+    if with_fs_mkdir_p(tmp_dir) != 0:
+        return
+    let stamp = f"{with_getpid()}-{with_clock_nanos()}"
+    let warmup_path = resolve_join(tmp_dir, f"test-warmup-{stamp}.with")
+    let out_path = resolve_join(tmp_dir, f"test-warmup-{stamp}.stdout")
+    let err_path = resolve_join(tmp_dir, f"test-warmup-{stamp}.stderr")
+    let sb = StringBuilder.new()
+    for (idx, mod_name) in std_mods.enumerate():
+        sb.push_str(f"use {mod_name} as _w{idx}\n")
+    sb.push_str("fn main: ()\n")
+    if with_fs_write_file(warmup_path, sb.to_str()) != 0:
+        return
+    var argv = build_graph_argv_append("", compiler_path)
+    argv = build_graph_argv_append(argv, "check")
+    var ai = 0
+    while ai < target.args.len():
+        let arg = target.args[ai]
+        if (arg == "--target" or arg == "--overflow" or arg == "--prelude" or arg == "--link-bundle") and ai + 1 < target.args.len():
+            argv = build_graph_argv_append(argv, arg)
+            argv = build_graph_argv_append(argv, target.args[ai + 1])
+            ai = ai + 2
+            continue
+        if arg == "--no-runtime" or arg == "--alloc":
+            argv = build_graph_argv_append(argv, arg)
+        ai = ai + 1
+    argv = build_graph_argv_append(argv, warmup_path)
+    let _rc = build_graph_rt_exec_argv_capture(argv, out_path, err_path, 180000)
+    let _rm1 = with_fs_remove_file(warmup_path)
+    let _rm2 = with_fs_remove_file(out_path)
+    let _rm3 = with_fs_remove_file(err_path)
 
 // The options each file's run takes: every argument that is not a test file
 // or directory, a value-taking option with its value.
@@ -6029,16 +6216,17 @@ fn cli_read_all_stdin() -> str:
 
 fn doc_field(line: &str, key: &str) -> str:
     let needle = key ++ "="
-    var i = 0
+    var i: isize = 0
     while i + needle.len() <= line.len():
-        let at_field = i == 0 or line[(i - 1)] == 32
-        if at_field and line.slice(i, (i + needle.len())) == needle:
-            let start = i + needle.len()
+        let hit = line.find(needle, i)
+        if hit < 0: return ""
+        if hit == 0 or line[hit - 1] == 32:
+            let start = hit + needle.len()
             var end = start
             while end < line.len() and line[end] != 32:
                 end = end + 1
             return line.slice(start, end)
-        i = i + 1
+        i = hit + 1
     ""
 
 fn doc_parse_span_start(span: &str) -> i32:
@@ -6076,12 +6264,12 @@ fn doc_path_is_project_source(path: &str, root: &str, requested: &str) -> bool:
     let prefix = if root.ends_with("/"): with_str_clone_ref(root) else: root ++ "/"
     path.starts_with(prefix)
 
-fn doc_source_line_at(text: &str, offset: i32):
+fn doc_source_line_at(text: &str, offset: isize):
     var start = offset
     if start < 0:
         start = 0
     if start > text.len():
-        start = text.len() as i32
+        start = text.len()
     while start > 0 and text[(start - 1)] != 10:
         start = start - 1
     var end = offset
@@ -7524,7 +7712,7 @@ type GetCommandOptions {
 }
 
 fn get_command_usage():
-    with_eprint("usage: with get [--force-reinstall] [--binary] [--from-source] [--option key=value] [c.<package>[@version] | <package>[@version]]")
+    with_eprint("usage: with get [--force-reinstall] [--binary] [--from-source] [--install-system-packages] [--option key=value] [c.<package>[@version] | <package>[@version]]")
     with_eprint("  c.<package>     C dependency via Conan Center")
     with_eprint("  <package>       With package (registry not yet available)")
     with_eprint("  (no arguments)  restore dependencies from lock file")
@@ -7582,6 +7770,8 @@ fn parse_get_command_options(argc: i32) -> GetCommandOptions:
             force_reinstall = true
         else if arg == "--from-source":
             conan_set_from_source(true)
+        else if arg == "--install-system-packages":
+            conan_set_install_system_packages(true)
         else if arg == "--binary":
             conan_set_binary(true)
         else if arg == "--option" or arg == "-o":

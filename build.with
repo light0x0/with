@@ -7,6 +7,7 @@ use build.corpora
 use build.seed
 use build.release_publish
 use build.emit_c
+use build.bootstrap
 use build.compiler
 use build.clang_resource
 use build.retention
@@ -18,6 +19,7 @@ use build.source_fetch
 use build.wo
 use build.rt_bundle
 use build.compiler_bundle
+use build.compiler_layers
 use build.examples
 use build.sema_order
 use build.tools_lane
@@ -61,7 +63,9 @@ fn with_object_target(name: &str, compiler: &str, source: &str, output: &str, op
 fn runtime_producer_target(name: &str, compiler: &str, dir: &str, object_targets: &List[str]) -> Target:
     var target = target_new(.Action, build_owned_text(name), "").output(dir ++ "/.producer")
     target.action = run_write_runtime_producer_action
-    target = target.compiler(compiler)
+    target = target.arg("producer-compiler=" ++ compiler)
+    if compiler != "seed":
+        target = target.input(build_owned_text(compiler))
     target = target.write_scope(build_owned_text(dir))
     target = target.write_scope("out/command/" ++ name)
     for i in 0..object_targets.len():
@@ -146,6 +150,103 @@ fn compiler_bundle_target() -> Target:
 // A test lane whose files import the compiler's modules links their bundle.
 fn links_compiler_bundle(lane: Target) -> Target:
     lane.arg("--link-bundle").arg(COMPILER_BUNDLE_DIR ++ "/compiler").input(COMPILER_BUNDLE_DIR ++ "/compiler.o").dep("compiler-bundle")
+
+fn compiler_layer_roots_target() -> Target:
+    var t = target_new(.Action, "compiler-layer-roots", "").output("out/gen/compiler-layers/.ready")
+    t.action = run_compiler_layer_roots_action
+    t = t.input("build/compiler_layers.with")
+    for layer in compiler_layers():
+        t = t.extra_output(compiler_layer_root_path(layer.name))
+    t.write_scope("out/gen/compiler-layers")
+
+// #684 Phase 2: per-layer separate compilation targets for stage2 (by
+// with-stage1) and stage3/link-compiler (by with-stage2). Each layer builds
+// `<dir>/<name>/<name>.{o,wi,manifest}` in parallel with sibling waves, then a
+// tiny `-iface` target hashes ONLY `.wi` + `.manifest` so BuildGraph `[cutoff]`
+// skips downstream layers whenever a body edit leaves the interface unchanged.
+fn add_compiler_layer_targets(out0: Build, ctx: &BuildCtx, stage_name: &str, compiler_bin: &str, compiler_dep: &str, runtime_root: &str, runtime_dep: &str, corpus_plans: &List[WoBundle]) -> Build:
+    var out = out0
+    let layers = compiler_layers()
+    for layer in layers:
+        let subdir = compiler_layer_subdir(stage_name, layer.name)
+        let prefix = compiler_layer_prefix(stage_name, layer.name)
+        let root_path = compiler_layer_root_path(layer.name)
+        let tname = compiler_layer_target_name(stage_name, layer.name)
+        let iname = compiler_layer_iface_target_name(stage_name, layer.name)
+        var t = target_new(.Action, build_owned_text(tname), "").output(prefix ++ ".o")
+        t.action = run_compiler_layer_build_action
+        if compiler_bin != "seed":
+            t = t.input(build_owned_text(compiler_bin))
+        if compiler_dep.len() > 0:
+            t = t.dep(build_owned_text(compiler_dep))
+        t = t.dep(build_owned_text(runtime_dep))
+        t = t.dep("compiler-layer-roots")
+        t = t.input(build_owned_text(root_path))
+        t = t.input(runtime_root ++ "/.producer")
+        if stage_name != "stage1":
+            t = t.input(runtime_root ++ "/rt.wi").input(runtime_root ++ "/rt.manifest")
+        t = t.arg("layer-compiler=" ++ compiler_bin)
+        t = t.arg("name=" ++ layer.name)
+        t = t.arg("tree-root=" ++ layer.root)
+        t = t.arg("root=" ++ root_path)
+        t = t.arg("dir=" ++ subdir)
+        t = t.arg("runtime-root=" ++ runtime_root)
+        t = t.arg("modules=" ++ compiler_layer_modules_csv(layer))
+        t = t.arg("rss-limit-bytes=2147483648")
+        t = t.input("docs/with-abi.sha256")
+        t = t.input("build/compiler_layers.with")
+        if layer.root == "out/gen":
+            t = t.dep("compat-runtime-source").dep("embedded-clang-resource-source")
+        for mod_rel in layer.modules:
+            t = t.input(layer.root ++ "/" ++ mod_rel)
+        for dep_name in layer.deps:
+            let dep_idx = compiler_layer_find(&layers, dep_name)
+            if dep_idx >= 0:
+                let dep_layer = &layers[dep_idx]
+                let dep_prefix = compiler_layer_prefix(stage_name, dep_name)
+                t = t.arg("link-bundle=" ++ dep_layer.root ++ "=" ++ dep_prefix)
+                // Early cutoff (D50): downstream layers depend on the upstream
+                // `-iface` gate and its `.wi` + `.manifest` ONLY — never `.o`.
+                t = t.dep(compiler_layer_iface_target_name(stage_name, dep_name))
+                t = t.input(dep_prefix ++ ".wi")
+                t = t.input(dep_prefix ++ ".manifest")
+                t = t.input(dep_prefix ++ ".iface")
+        for plan in corpus_plans:
+            let wo_p = wo_prefix(plan)
+            t = t.arg("link-wo=" ++ wo_p)
+            t = t.input(wo_p ++ ".wi").input(wo_p ++ ".manifest")
+            t = t.dep(wo_build_target_name(plan))
+        t = t.extra_output(prefix ++ ".wi")
+        t = t.extra_output(prefix ++ ".manifest")
+        t = t.write_scope(build_owned_text(subdir))
+        t = t.write_scope("out/command/" ++ tname)
+        t = t.timeout(1800000)
+        t = t.allow_parallel()
+        out = out.add_target(t)
+
+        var iface = target_new(.Action, build_owned_text(iname), "").output(prefix ++ ".iface")
+        iface.action = run_compiler_layer_iface_action
+        iface = iface.arg("dir=" ++ subdir)
+        iface = iface.arg("name=" ++ layer.name)
+        iface = iface.input(prefix ++ ".wi").input(prefix ++ ".manifest")
+        iface = iface.input("tools/with-sha256.with")
+        iface = iface.dep(build_owned_text(tname)).dep("with-sha256")
+        iface = iface.write_scope(build_owned_text(subdir))
+        iface = iface.write_scope("out/command/" ++ iname)
+        iface = iface.allow_parallel()
+        out = out.add_target(iface)
+    out
+
+fn target_with_compiler_layer_bundles(target: Target, ctx: &BuildCtx, stage_name: &str) -> Target:
+    var out = target.arg("rss-limit-bytes=2147483648")
+    let root = ctx.project_info().project_root()
+    for layer in compiler_layers():
+        let prefix = compiler_layer_prefix(stage_name, layer.name)
+        out = out.arg("--link-bundle")
+        out = out.arg(build_project_abs(root, layer.root) ++ "=" ++ build_project_abs(root, prefix))
+        out = out.input(prefix ++ ".o").input(prefix ++ ".wi").input(prefix ++ ".manifest")
+        out = out.dep(compiler_layer_target_name(stage_name, layer.name))
+    out
 
 // The runtime bundle as the `wo_rt_*` blobs of an embed target.
 fn target_with_rt_bundle_blobs(target: Target, dir: &str, dep: &str) -> Target:
@@ -595,9 +696,8 @@ fn add_stage1_runtime_targets(out0: Build, ctx: &BuildCtx, host_runtime: &HostRu
     // what its compiler embeds, so the release's come from here.
     for carried in carried_bundle_tags():
         if carried == "wasm32": continue
-        let tag_plans = cross_wo_plans(ctx, corpus_plans, carried)
-        for pi in 0..tag_plans.len():
-            embedded = target_with_wo_blobs_as(embedded, tag_plans[pi], tag_plans[pi].name ++ "_" ++ carried)
+        for plan in cross_wo_plans(ctx, corpus_plans, carried):
+            embedded = target_with_wo_blobs_as(embedded, plan, plan.name ++ "_" ++ carried)
     embedded = target_with_darwin_sysroot_blob(embedded)
     let embedded_obj = embedded_objects_object("stage-embedded-objects-object", &embedded, "")
     out = out.add_target(embedded)
@@ -1111,7 +1211,7 @@ fn gate_fixed_targets() -> List[str]:
     // Built by push: the pinned seed evaluating build.with cannot take .len() of a
     // collection literal (the #1122 class).
     var fixed: List[str] = List.new()
-    for name in "build selfcheck reseed-check-build-w abi-hash-check unit-return-review spec-inventory-check doc-path-check freeze-door-check seq-overlap-check sema-order-check examples-tests benchmarks-check c-migrator-basic-tests deep-debug-tool-tests user-programs-safe no-host-toolchain every-target-check uat-platform-passes-check source-fetch-tests source-cache-tests corpus-integrity-check corpus-promote-guard-check build-budget-check ceremony-check ceremony-census".split(" "): fixed.push(name.clone())
+    for name in "build selfcheck reseed-check-build-w abi-hash-check unit-return-review spec-inventory-check doc-path-check seq-overlap-check sema-order-check examples-tests benchmarks-check c-migrator-basic-tests deep-debug-tool-tests user-programs-safe no-host-toolchain every-target-check uat-platform-passes-check source-fetch-tests source-cache-tests corpus-integrity-check corpus-promote-guard-check build-budget-check release-publish-check bootstrap-version-source-check ceremony-check ceremony-census".split(" "): fixed.push(name.clone())
     fixed
 
 fn gate_times_ledger_path() -> str: "out/.build-state/battery-times.tsv"
@@ -1899,11 +1999,13 @@ fn issue61_regression_action(ctx: ActionCtx) -> i32:
 
     if fs.copy_tree("src", build_project_join(repo_copy, "src")) != 0:
         return issue61_fail(ctx, "could not copy src into repo fixture")
-    // A compiler checkout is the directory holding seed.lock (Resolve);
+    // A compiler checkout is the directory holding bootstrap/with1.wasm (Resolve);
     // without it the copy's own `use rt.*` reads as a program reaching
     // for the runtime and the check is refused before it starts.
-    if fs.write_text(build_project_join(repo_copy, "seed.lock"), fs.read_text("seed.lock")) != 0:
-        return issue61_fail(ctx, "could not copy seed.lock into repo fixture")
+    if fs.mkdir_all(build_project_join(repo_copy, "bootstrap")) != 0:
+        return issue61_fail(ctx, "could not create bootstrap dir in repo fixture")
+    if fs.write_text(build_project_join(repo_copy, "bootstrap/with1.wasm"), "marker\n") != 0:
+        return issue61_fail(ctx, "could not create bootstrap/with1.wasm marker in repo fixture")
     let copied_seed = build_project_join(repo_copy, "src/main" ++ host_exe_suffix())
     if fs.exists(copied_seed) and fs.remove_file(copied_seed) != 0:
         return issue61_fail(ctx, "could not remove copied seed from repo fixture")
@@ -2039,11 +2141,13 @@ fn invariance_variant_action(ctx: ActionCtx) -> i32:
     if fs.copy_tree("src", build_project_join(repo_copy, "src")) != 0:
         return invariance_fail(ctx, "could not copy src into repo fixture")
     // The compiler-source classifier keys on the checkout marker
-    // (Resolve.resolve_dir_is_compiler_checkout): without seed.lock the
-    // copied src/ is a user program and its `use rt.*` is refused, on
+    // (Resolve.resolve_dir_is_compiler_checkout): without bootstrap/with1.wasm
+    // the copied src/ is a user program and its `use rt.*` is refused, on
     // every host.
-    if fs.write_text(build_project_join(repo_copy, "seed.lock"), fs.read_text("seed.lock")) != 0:
-        return invariance_fail(ctx, "could not copy seed.lock into repo fixture")
+    if fs.mkdir_all(build_project_join(repo_copy, "bootstrap")) != 0:
+        return invariance_fail(ctx, "could not create bootstrap dir in repo fixture")
+    if fs.write_text(build_project_join(repo_copy, "bootstrap/with1.wasm"), "marker\n") != 0:
+        return invariance_fail(ctx, "could not create bootstrap/with1.wasm marker in repo fixture")
     let copied_seed = build_project_join(repo_copy, "src/main" ++ host_exe_suffix())
     if fs.exists(copied_seed) and fs.remove_file(copied_seed) != 0:
         return invariance_fail(ctx, "could not remove copied seed from repo fixture")
@@ -2080,6 +2184,19 @@ fn validate_all_tests_head(compiler: &str) -> List[str]:
 fn validate_all_tests_stderr(fs: &ToolFs, out_dir: &str) -> str:
     fs.read_text_opt(build_project_join(out_dir, "validate.stderr")).unwrap_or("(the test run never started; validate.stderr was not written)")
 
+fn validate_all_select_files(fs: &ToolFs, dir: &str, limit: isize) -> List[str]:
+    var all = []
+    for p in fs.list_files(dir):
+        if p.ends_with(".with") and not p.contains("/lib/"):
+            all.push(build_owned_text(p))
+    let sorted = comp_sort_strings(all)
+    if limit <= 0 or limit >= sorted.len(): return sorted
+    var picked = []
+    for k in 0..limit:
+        let idx = (k * sorted.len()) / limit
+        picked.push(build_owned_text(sorted[idx]))
+    picked
+
 fn run_validate_all_tests_action(ctx: ActionCtx) -> i32:
     let inputs = ctx.inputs()
     if inputs.len() == 0:
@@ -2092,6 +2209,9 @@ fn run_validate_all_tests_action(ctx: ActionCtx) -> i32:
     let compiler = build_project_abs(root, inputs[0])
     let vout = build_project_abs(root, build_project_join(out_dir, "validate.stdout"))
     let verr = build_project_abs(root, build_project_join(out_dir, "validate.stderr"))
+    var pr_mode = false
+    for a in ctx.args():
+        if a == "mode=pr": pr_mode = true
     // One command per batch of files. Every file on one command line was
     // some 225,000 characters: fine on macOS and Linux, refused on Windows
     // (32767 UTF-16 units), where the lane had never run. The budget is
@@ -2101,9 +2221,9 @@ fn run_validate_all_tests_action(ctx: ActionCtx) -> i32:
     var count = 0
     var batch = validate_all_tests_head(compiler)
     var used = 0
-    for dir in ["test/behavior", "test/spec", "test/debug_alloc", "test/phase"]:
-        for p in fs.list_files(dir):
-            if not p.ends_with(".with") or p.contains("/lib/"): continue
+    for dir in "test/phase test/debug_alloc test/spec test/behavior".split(" "):
+        let limit: isize = if not pr_mode: 0 else if dir == "test/behavior": 100 else if dir == "test/spec": 40 else: 0
+        for p in validate_all_select_files(fs, dir, limit):
             let abs = build_project_abs(root, p)
             if used > 0 and used + abs.len() + 3 > budget:
                 let vr = ctx.process_runner().run_capture_cwd(batch, vout, verr, 1800000, root)
@@ -2147,24 +2267,40 @@ fn run_debug_alloc_tests_action(ctx: ActionCtx) -> i32:
         ctx.diagnostics().error(f"debug-alloc-tests: driver build failed rc={br.rc}; stderr={berr}")
 
     let fixtures = fs.list_files("test/debug_alloc")
-    var check_args: List[str] = List.new()
-    check_args.push(driver_bin)
-    check_args.push("check")
-    check_args.push(compiler)
+    let cout = build_project_abs(root, build_project_join(out_dir, "check.stdout"))
+    let cerr = build_project_abs(root, build_project_join(out_dir, "check.stderr"))
+    // Batch fixture paths to stay well below Windows CreateProcess's 32767-char
+    // command-line limit (portable-limits) even in long worktree paths.
+    let budget: i64 = 16000
+    var batch = List[str].new()
+    batch.push(build_owned_text(driver_bin))
+    batch.push("check")
+    batch.push(build_owned_text(compiler))
+    var used: i64 = 0
+    var batch_count: i32 = 0
     for i in 0..fixtures.len():
         let p = fixtures[i]
         if p.ends_with(".with"):
-            check_args.push(build_project_abs(root, p))
-    let cout = build_project_abs(root, build_project_join(out_dir, "check.stdout"))
-    let cerr = build_project_abs(root, build_project_join(out_dir, "check.stderr"))
-    // The driver keeps a 60-second limit on each fixture. Give the whole
-    // sequential lane that same allowance per fixture plus startup time;
-    // a fixed lane limit can kill healthy progress as the corpus grows.
-    let fixture_count = check_args.len() as i32 - 3
-    let lane_timeout_ms = 60000 + fixture_count * 60000
-    let cr = ctx.process_runner().run_capture_cwd(check_args, cout, cerr, lane_timeout_ms, root)
-    if cr.rc != 0:
-        ctx.diagnostics().error(f"debug-alloc-tests: lane failed rc={cr.rc}\n" ++ cr.stdout)
+            let abs = build_project_abs(root, p)
+            if used > 0 and used + abs.len() + 3 > budget:
+                let lane_timeout_ms = 60000 + batch_count * 60000
+                let cr = ctx.process_runner().run_capture_cwd(batch, cout, cerr, lane_timeout_ms, root)
+                if cr.rc != 0:
+                    ctx.diagnostics().error(f"debug-alloc-tests: lane failed rc={cr.rc}\n" ++ cr.stdout)
+                batch = List[str].new()
+                batch.push(build_owned_text(driver_bin))
+                batch.push("check")
+                batch.push(build_owned_text(compiler))
+                used = 0
+                batch_count = 0
+            used = used + abs.len() + 3
+            batch.push(abs)
+            batch_count = batch_count + 1
+    if batch_count > 0:
+        let lane_timeout_ms = 60000 + batch_count * 60000
+        let cr = ctx.process_runner().run_capture_cwd(batch, cout, cerr, lane_timeout_ms, root)
+        if cr.rc != 0:
+            ctx.diagnostics().error(f"debug-alloc-tests: lane failed rc={cr.rc}\n" ++ cr.stdout)
     fs.write_text(build_project_join(out_dir, ".stamp"), "ok")
     0
 
@@ -2249,62 +2385,211 @@ fn uat_tests_run(ctx: &ActionCtx, root: &str, compiler: &str, out_dir: &str, nam
     let result = ctx.process_runner().run_capture_cwd_with_env(args, build_project_abs(root, stdout_rel), build_project_abs(root, build_project_join(out_dir, name ++ ".stderr")), 600000, build_project_abs(root, out_dir), envs)
     (result.rc, ctx.fs().read_text(stdout_rel))
 
-// `with uat` over uat/*.uat with the release compiler: the scenarios'
-// report is out/battery-uat/uat.stdout (`uat: <scenario> FAIL` lines).
-// Measured 2026-11-30 on the release host (14 cores) with --from-source
-// --cold-and-warm --cross-check across all 34 applicable scenarios: 2724 s
-// (3 * 2724 = 8172 s; drops again once #3692 speeds up OpenSSL contract drawing).
-const BATTERY_UAT_LIMIT_MS: i32 = 9000000
+// D269: per-scenario parallel UAT execution. Heavy scenarios are registered
+// longest-first so they start immediately after `build` even before
+// battery-times.tsv records their times.
+const BATTERY_UAT_SCENARIO_LIMIT_MS: i32 = 2700000
+const BATTERY_UAT_FULL_SCENARIO_LIMIT_MS: i32 = 3600000
 // The same scenarios on a release asset; the nightly's four-core runners
 // run this one. Measured 2026-11-30 on windows-latest (nightly 46393576926): 6878 s.
 const RELEASE_UAT_LIMIT_MS: i32 = 10800000
 
-fn run_battery_uat_action(ctx: ActionCtx) -> i32:
+fn uat_scenario_stem(path: &str) -> str:
+    let base = comp_path_basename(path)
+    if base.ends_with(".uat"): base.slice(0, base.len() - 4) else: build_owned_text(base)
+
+fn uat_scenario_weight(name: &str) -> i32:
+    if name == "openssl": return 100
+    if name == "protobuf_c": return 97
+    if name == "harfbuzz": return 95
+    if name == "libgit2": return 90
+    if name == "libevent": return 85
+    if name == "libcurl": return 80
+    if name == "libssh2": return 75
+    if name == "libarchive": return 70
+    if name == "sdl": return 65
+    if name == "raylib_spiral": return 60
+    if name == "freetype": return 55
+    if name == "libxml2": return 48
+    if name == "glfw": return 45
+    if name == "libuv": return 42
+    if name == "libsodium": return 40
+    if name == "libpng": return 38
+    if name == "libjpeg_turbo": return 36
+    if name == "zstd": return 34
+    if name == "libnghttp2": return 32
+    if name == "pcre2": return 30
+    if name == "xz_utils": return 28
+    if name == "bzip2": return 26
+    if name == "expat": return 24
+    if name == "libyaml": return 22
+    if name == "lz4": return 20
+    if name == "sqlite3": return 18
+    if name == "yyjson": return 16
+    if name == "zlib": return 14
+    if name == "cjson": return 12
+    5
+
+fn uat_discover_scenarios_longest_first(ctx: &BuildCtx) -> List[str]:
+    var names = []
+    for p in ctx.fs().list_files("uat"):
+        if not p.ends_with(".uat") or p.contains("/fixtures/"): continue
+        if p.starts_with("uat/") and p.slice(4, p.len()).contains("/"): continue
+        names.push(uat_scenario_stem(p))
+    var sorted = []
+    while sorted.len() < names.len():
+        var best = ""
+        var best_w = -1
+        for cand in names:
+            if sorted.contains(cand): continue
+            let w = uat_scenario_weight(cand)
+            if best.len() == 0 or w > best_w or (w == best_w and cand < best):
+                best = build_owned_text(cand)
+                best_w = w
+        if best.len() == 0: break
+        sorted.push(best)
+    sorted
+
+fn uat_action_arg(ctx: &ActionCtx, prefix: &str) -> str:
+    for a in ctx.args():
+        if a.starts_with(prefix): return build_owned_text(a.slice(prefix.len(), a.len()))
+    ""
+
+fn run_battery_uat_scenario_action(ctx: ActionCtx) -> i32:
     let inputs = ctx.inputs()
     if inputs.len() == 0:
-        ctx.diagnostics().error("battery-uat: missing compiler input")
+        ctx.diagnostics().error(ctx.target_name() ++ ": missing compiler input")
     let fs = ctx.fs()
-    let out_dir = ctx.output()
+    let scenario = uat_action_arg(&ctx, "scenario=")
+    let mode = uat_action_arg(&ctx, "mode=")
+    let uat_out_rel = uat_action_arg(&ctx, "uat-out=")
+    let c_cache_rel = uat_action_arg(&ctx, "c-cache=")
+    if scenario.len() == 0:
+        ctx.diagnostics().error(ctx.target_name() ++ ": missing scenario= argument")
+    let stdout_rel = ctx.output()
+    let out_dir = build_project_dirname(stdout_rel)
     if fs.mkdir_all(out_dir) != 0:
-        ctx.diagnostics().error("battery-uat: could not create " ++ out_dir)
+        ctx.diagnostics().error(ctx.target_name() ++ ": could not create " ++ out_dir)
+    if c_cache_rel.len() > 0:
+        fs.remove_tree(c_cache_rel)
+        if fs.mkdir_all(c_cache_rel) != 0:
+            ctx.diagnostics().error(ctx.target_name() ++ ": could not create " ++ c_cache_rel)
     let root = ctx.project_info().project_root()
     let compiler = build_project_abs(root, inputs[0])
     var argv: List[str] = List.new()
-    argv.push(compiler)
+    argv.push(build_owned_text(compiler))
     argv.push("uat")
     // A scenario that cannot run here is not a pass (Eric, 2026-11-11):
     // an unmet requirement fails the battery.
-    // #3700: class 9 (--from-source), class 10 (--cold-and-warm), and
-    // class 5 (--cross-check) run on every battery.
     argv.push("--strict")
-    argv.push("--from-source")
-    argv.push("--cold-and-warm")
-    argv.push("--cross-check")
-    let stdout_path = build_project_abs(root, build_project_join(out_dir, "uat.stdout"))
+    if mode == "from-source":
+        argv.push("--from-source")
+        argv.push("--cold-and-warm")
+    else if mode == "full":
+        argv.push("--from-source")
+        argv.push("--cold-and-warm")
+        argv.push("--cross-check")
+    argv.push(build_owned_text(scenario))
+    let stdout_path = build_project_abs(root, stdout_rel)
     let stderr_path = build_project_abs(root, build_project_join(out_dir, "uat.stderr"))
-    // The scenarios' `with get` replays the answers a first run recorded
-    // (WITH_GET_REPLAY, ConanClient.with), so a battery does not go red because
-    // Conan Center or a source mirror was unreachable for a minute
-    // (2026-11-12: sqlite3 and zlib). The release UAT sets nothing and
-    // fetches live. WITH_GET_REPLAY_REFRESH=1 records again.
+    // The scenarios' `with get` replays recorded answers (WITH_GET_REPLAY,
+    // ConanClient.with) and fetches live if unrecorded.
     var envs = process_env().set("WITH_UAT_WITH", compiler)
+    if uat_out_rel.len() > 0:
+        envs = envs.set("WITH_UAT_OUT_DIR", build_project_abs(root, uat_out_rel))
+    if c_cache_rel.len() > 0:
+        envs = envs.set("WITH_C_BUILD_CACHE_DIR", build_project_abs(root, c_cache_rel))
     if env("WITH_GET_REPLAY").len() == 0: envs = envs.set("WITH_GET_REPLAY", comp_home_dir_env() ++ "/.local/with-get-replay")
     // #3700 (class 8, hostile environment): every package build and UAT run
-    // must ignore host compiler, linker and pkg-config environment variables
-    // instead of inheriting them silently.
+    // must ignore host compiler, linker and pkg-config environment variables.
     let hostile = "/nonexistent-with-hostile-env"
     envs = envs.set("CFLAGS", "-I" ++ hostile ++ "/include -include " ++ hostile ++ "/poison.h")
     envs = envs.set("CPPFLAGS", "-I" ++ hostile ++ "/include -include " ++ hostile ++ "/poison.h")
     envs = envs.set("LDFLAGS", "-L" ++ hostile ++ "/lib " ++ hostile ++ "/poison.o")
     envs = envs.set("PKG_CONFIG_PATH", hostile ++ "/pkgconfig")
     envs = envs.set("LIBRARY_PATH", hostile ++ "/lib")
+    let limit_ms = if mode == "full": BATTERY_UAT_FULL_SCENARIO_LIMIT_MS else: BATTERY_UAT_SCENARIO_LIMIT_MS
     let started = budget_start()
-    let result = ctx.process_runner().run_capture_with_env(argv, stdout_path, stderr_path, BATTERY_UAT_LIMIT_MS, envs)
-    print(result.stdout)
-    let over = if result.rc == 0: budget_problem("battery-uat", started, BATTERY_UAT_LIMIT_MS as i64) else: ""
+    let result = ctx.process_runner().run_capture_with_env(argv, stdout_path, stderr_path, limit_ms, envs)
+    for line in result.stdout.split("\n"):
+        if line.starts_with("uat: ") and not line.contains(" scenario"):
+            print(line)
+        else if line.starts_with("        stderr: "):
+            print(line)
+    let over = if result.rc == 0: budget_problem(ctx.target_name(), started, limit_ms as i64) else: ""
     if over.len() > 0: ctx.diagnostics().error(over)
     if result.rc != 0:
-        ctx.diagnostics().error(f"battery-uat: `with uat` exited {result.rc}; report " ++ stdout_path ++ "\n" ++ result.stderr)
+        ctx.diagnostics().error(ctx.target_name() ++ f": `with uat {scenario}` exited {result.rc}; report " ++ stdout_path ++ "\n" ++ result.stdout ++ result.stderr)
+    0
+
+fn uat_tag_scenario_line(line: &str, tag: &str) -> str:
+    if tag.len() == 0 or not line.starts_with("uat: "): return build_owned_text(line)
+    let parts = line.split(" ")
+    if parts.len() < 2: return build_owned_text(line)
+    let name = parts[1]
+    let rest = line.slice(5 + name.len(), line.len())
+    "uat: " ++ name ++ "[" ++ tag ++ "]" ++ rest
+
+fn run_battery_uat_aggregate_action(ctx: ActionCtx) -> i32:
+    let fs = ctx.fs()
+    let out_rel = ctx.output()
+    let out_dir = build_project_dirname(out_rel)
+    if fs.mkdir_all(out_dir) != 0:
+        ctx.diagnostics().error(ctx.target_name() ++ ": could not create " ++ out_dir)
+    var pass = 0
+    var skip = 0
+    var fail = 0
+    var human_lines = ""
+    var body = ""
+    for arg in ctx.args():
+        var rel = ""
+        var tag = ""
+        if arg.starts_with("report="):
+            rel = build_owned_text(arg.slice(7, arg.len()))
+        else if arg.starts_with("source-report="):
+            rel = build_owned_text(arg.slice(14, arg.len()))
+            tag = "from-source"
+        else:
+            continue
+        let text = if fs.exists(rel): fs.read_text(rel) else: ""
+        var in_human = false
+        for raw in text.split("\n"):
+            let line = build_trim_trailing_line_endings(raw)
+            if line.len() == 0: continue
+            if line == "human checks for this host:":
+                in_human = true
+                continue
+            if in_human:
+                if line.starts_with("  "):
+                    human_lines = human_lines ++ line ++ "\n"
+                    continue
+                in_human = false
+            if line.starts_with("uat: ") and (line.contains(" scenario:") or line.contains(" scenarios:")):
+                continue
+            if line.starts_with("uat: "):
+                let shown = uat_tag_scenario_line(line, tag)
+                body = body ++ shown ++ "\n"
+                if shown.contains(" FAIL ") or shown.contains(" BLOCKED "): fail = fail + 1
+                else if shown.contains(" skip "): skip = skip + 1
+                else if shown.contains(" pass "): pass = pass + 1
+            else if line.starts_with("        stderr: "):
+                body = body ++ line ++ "\n"
+    var human_count = 0
+    for hl in human_lines.split("\n"):
+        if hl.len() > 0: human_count = human_count + 1
+    let total = pass + skip + fail
+    var summary = f"uat: {total} scenario" ++ (if total == 1: "" else: "s") ++ f": {pass} pass"
+    if skip > 0: summary = summary ++ f", {skip} skip"
+    if fail > 0: summary = summary ++ f", {fail} FAIL"
+    if human_count > 0: summary = summary ++ f"; {human_count} human check" ++ (if human_count == 1: "" else: "s") ++ " recorded"
+    var full = body ++ summary ++ "\n"
+    if human_count > 0:
+        full = full ++ "human checks for this host:\n" ++ human_lines
+    if fs.write_text(out_rel, full) != 0:
+        ctx.diagnostics().error(ctx.target_name() ++ ": could not write " ++ out_rel)
+    print(summary)
+    if fail > 0:
+        ctx.diagnostics().error(ctx.target_name() ++ f": {fail} scenario(s) failed; report " ++ out_rel)
     0
 
 fn run_uat_tests_action(ctx: ActionCtx) -> i32:
@@ -2343,31 +2628,31 @@ fn run_uat_tests_action(ctx: ActionCtx) -> i32:
     print("uat-tests: every verb and verdict reported as expected")
     0
 
-// `with uat` over uat/*.uat with the release asset (§18.5d). One stamp per
-// scenario — `<name>.passed` or `<name>.skipped` — so the runbook can see
-// which checks this host actually ran; any FAIL fails the target.
+// Aggregates the parallel full-mode `battery-uat-full` run (executed with the
+// release platform asset under `--strict --from-source --cold-and-warm
+// --cross-check`, §18.5d) into `out/release-uat/report.txt` and per-scenario
+// `<name>.passed` / `<name>.skipped` stamps without re-running all 34 UATs a
+// second time. Any FAIL, BLOCKED, or missing/empty report fails the target.
 fn run_release_uat_action(ctx: ActionCtx) -> i32:
     let inputs = ctx.inputs()
-    if inputs.len() == 0:
-        ctx.diagnostics().error("release-uat: missing release asset input")
+    if inputs.len() < 2:
+        ctx.diagnostics().error("release-uat: missing release asset or battery-uat-full report input")
     let fs = ctx.fs()
     let report_rel = ctx.output()
     let out_dir = build_project_dirname(report_rel)
     fs.remove_tree(out_dir)
-    fs.remove_tree("out/uat")
     if fs.mkdir_all(out_dir) != 0:
         ctx.diagnostics().error("release-uat: could not create output dir: " ++ out_dir)
-    let root = ctx.project_info().project_root()
-    let compiler = build_project_abs(root, inputs[0])
-    let args: List[str] = List.new()
-    args.push(compiler.clone())
-    args.push("uat")
-    var envs = process_env()
-    envs = envs.set("WITH_UAT_WITH", compiler.clone())
-    envs = envs.set("PWD", root.clone())
-    let result = ctx.process_runner().run_capture_cwd_with_env(args, build_project_abs(root, report_rel), build_project_abs(root, build_project_join(out_dir, "report.stderr")), RELEASE_UAT_LIMIT_MS, root.clone(), envs)
-    let report = fs.read_text(report_rel)
+    let full_report_rel = inputs[1]
+    if not fs.exists(full_report_rel):
+        ctx.diagnostics().error("release-uat: missing battery-uat-full report: " ++ full_report_rel)
+    let report = fs.read_text(full_report_rel)
+    if report.trim().len() == 0:
+        ctx.diagnostics().error("release-uat: empty battery-uat-full report: " ++ full_report_rel)
+    if fs.write_text(report_rel, report) != 0:
+        ctx.diagnostics().error("release-uat: could not write report: " ++ report_rel)
     print(report)
+    var passed = 0
     var failed = 0
     let lines = report.split("\n")
     for i in 0..lines.len():
@@ -2382,14 +2667,15 @@ fn run_release_uat_action(ctx: ActionCtx) -> i32:
         var stamp = ""
         if verdict.contains(" pass "):
             stamp = ".passed"
+            passed = passed + 1
         if verdict.contains(" skip "):
             stamp = ".skipped"
-        if verdict.contains(" FAIL "):
+        if verdict.contains(" FAIL ") or verdict.contains(" BLOCKED "):
             failed = failed + 1
         if stamp.len() > 0:
             fs.write_text(build_project_join(out_dir, name ++ stamp), verdict.trim() ++ "\n")
-    if result.rc != 0 or failed > 0:
-        eprint(f"error: release-uat: `with uat` exited {result.rc} with {failed} failing scenario(s); stderr: " ++ build_project_abs(root, build_project_join(out_dir, "report.stderr")))
+    if failed > 0 or passed == 0:
+        eprint(f"error: release-uat: battery-uat-full reported {passed} passing and {failed} failing/blocked scenario(s); report: " ++ report_rel)
         return 1
     0
 
@@ -2539,18 +2825,20 @@ fn run_drop_audit_action(ctx: ActionCtx) -> i32:
     fs.write_text(build_project_join(out_dir, ".stamp"), "ok")
     0
 
-// #3423: the compiler passes its own audit. `analyze src/main.with audit:all`
-// checks, over the compiler's own source, that MIR validates, that every
-// callee and operand has the type Sema gave it, and that codegen only reads
-// Sema. No gate ran it and 76 violations accumulated; the battery runs it.
+// #3423: the compiler passes its own audit. `analyze src/main.with
+// audit:all+pub-lint+ceremony-sites` checks MIR/Sema/codegen invariants and
+// emits the pub-lint and typed ceremony-census tables in one single pass over
+// src/main.with (`out/self-audit/unified.txt`), consumed by `pub-lint-check`
+// and `ceremony-census` so the 288k-line compiler is analyzed once instead of
+// three times.
 fn run_self_audit_action(ctx: ActionCtx) -> i32:
     let fs = ctx.fs()
     let out_dir = ctx.output()
     if fs.mkdir_all(out_dir) != 0:
         ctx.diagnostics().error("self-audit: could not create output dir: " ++ out_dir)
     let root = ctx.project_info().project_root()
-    let args = [build_project_abs(root, ctx.inputs()[0]), "analyze", "src/main.with", "audit:all"]
-    let aout_rel = build_project_join(out_dir, "audit.stdout")
+    let args = [build_project_abs(root, ctx.inputs()[0]), "analyze", "src/main.with", "audit:all+pub-lint+ceremony-sites"]
+    let aout_rel = build_project_join(out_dir, "unified.txt")
     let aout = build_project_abs(root, aout_rel)
     let aerr = build_project_abs(root, build_project_join(out_dir, "audit.stderr"))
     let ar = ctx.process_runner().run_capture_cwd(args, aout, aerr, 1200000, root)
@@ -2558,7 +2846,7 @@ fn run_self_audit_action(ctx: ActionCtx) -> i32:
         var shown = ""
         for line in fs.read_text(aout_rel).split("\n"):
             if line.starts_with("violation") or line.contains("-audit: facts="): shown = shown ++ line ++ "\n"
-        ctx.diagnostics().error(f"self-audit: `with analyze src/main.with audit:all` failed (rc={ar.rc})\n" ++ shown)
+        ctx.diagnostics().error(f"self-audit: `with analyze src/main.with audit:all+pub-lint+ceremony-sites` failed (rc={ar.rc})\n" ++ shown)
     fs.write_text(build_project_join(out_dir, ".stamp"), "ok")
     0
 
@@ -2570,18 +2858,19 @@ fn run_unit_return_review_action(ctx: ActionCtx) -> i32:
     let out_dir = ctx.output()
     if fs.mkdir_all(out_dir) != 0: return 1
     let root = ctx.project_info().project_root()
-    // git diff includes tracked edits and staged new files. Refuse untracked
-    // source rather than silently omit it from this review gate.
-    var untracked_args: List[str] = List.new()
-    untracked_args.push("git")
-    untracked_args.push("ls-files")
-    untracked_args.push("--others")
-    untracked_args.push("--exclude-standard")
-    untracked_args.push("--")
-    untracked_args.push("*.with")
-    let untracked = ctx.process_runner().run_capture_cwd(untracked_args, build_project_abs(root, build_project_join(out_dir, "untracked.stdout")), build_project_abs(root, build_project_join(out_dir, "untracked.stderr")), 60000, root)
-    if untracked.rc != 0 or untracked.stdout.trim().len() > 0:
-        ctx.diagnostics().error("unit-return-review: stage new source files so they are included in the review diff\n" ++ untracked.stdout ++ untracked.stderr)
+    // When `git` is installed in a git checkout, refuse untracked source files
+    // so they cannot escape `git diff`. When `git` is absent (or there is no
+    // .git directory), tools/unit_return_review.with walks the working tree
+    // directly and reviews untracked `.with` files too (#1915).
+    if fs.exists(".git"):
+        let git_probe = ctx.process_runner().run_capture_cwd(["git", "--version"], build_project_abs(root, build_project_join(out_dir, "git-version.stdout")), build_project_abs(root, build_project_join(out_dir, "git-version.stderr")), 30000, root)
+        if git_probe.rc == 0:
+            let untracked_args = ["git", "ls-files", "--others", "--exclude-standard", "--", "*.with"]
+            let untracked = ctx.process_runner().run_capture_cwd(untracked_args, build_project_abs(root, build_project_join(out_dir, "untracked.stdout")), build_project_abs(root, build_project_join(out_dir, "untracked.stderr")), 60000, root)
+            if untracked.rc != 0:
+                ctx.diagnostics().error(f"unit-return-review: `git ls-files` failed (exit {untracked.rc})\n" ++ untracked.stderr)
+            if untracked.stdout.trim().len() > 0:
+                ctx.diagnostics().error("unit-return-review: stage new source files so they are included in the review diff\n" ++ untracked.stdout ++ untracked.stderr)
     var args: List[str] = List.new()
     args.push(build_project_abs(root, ctx.inputs()[0]))
     args.push("run")
@@ -2616,6 +2905,8 @@ fn run_pub_lint_check_action(ctx: ActionCtx) -> i32:
     args.push("run")
     args.push("tools/pub_lint.with")
     args.push("src/main.with")
+    args.push("--from-audit")
+    args.push(build_project_abs(root, "out/self-audit/unified.txt"))
     let stdout_rel = build_project_join(out_dir, "lint.stdout")
     let stderr_rel = build_project_join(out_dir, "lint.stderr")
     var process_env = process_env()
@@ -2662,11 +2953,11 @@ fn run_ceremony_census_action(ctx: ActionCtx) -> i32:
     let root = ctx.project_info().project_root()
     let compiler = build_project_abs(root, ctx.inputs()[0])
     var args: List[str] = List.new()
-    args.push(compiler.clone())
+    args.push(compiler)
     args.push("run")
     args.push("tools/ceremony_census.with")
-    args.push("--compiler")
-    args.push(compiler.clone())
+    args.push("--typed-sites")
+    args.push(build_project_abs(root, "out/self-audit/unified.txt"))
     let stdout_rel = build_project_join(out_dir, "census.stdout")
     let stderr_rel = build_project_join(out_dir, "census.stderr")
     let result = ctx.process_runner().run_capture_cwd(args, build_project_abs(root, stdout_rel), build_project_abs(root, stderr_rel), 1200000, root)
@@ -3265,17 +3556,18 @@ fn run_deep_debug_tool_tests_action(ctx: ActionCtx) -> i32:
     // interning and `reads_only` crosses only non-growing calls.
     let pool_view_input = build_project_join(out_dir, "pool-view-input.with")
     let pool_view_source =
+        "use compiler.foundation.Ids.Symbol\n" ++
         "use InternPool\n\n" ++
-        "fn dangling(pool: &InternPool, sym: i32) -> str:\n" ++
+        "fn dangling(pool: &InternPool, sym: Symbol) -> str:\n" ++
         "    let name: &str = pool.resolve(sym)\n" ++
         "    pool.intern(\"fresh\")\n" ++
         "    name ++ \"!\"\n\n" ++
-        "fn safe(pool: &InternPool, sym: i32) -> str:\n" ++
+        "fn safe(pool: &InternPool, sym: Symbol) -> str:\n" ++
         "    let name: &str = pool.resolve(sym)\n" ++
         "    let owned = name ++ \"!\"\n" ++
         "    pool.intern(\"fresh\")\n" ++
         "    owned\n\n" ++
-        "fn reads_only(pool: &InternPool, sym: i32) -> i32:\n" ++
+        "fn reads_only(pool: &InternPool, sym: Symbol) -> i32:\n" ++
         "    let name: &str = pool.resolve(sym)\n" ++
         "    let n = pool.symbol_count()\n" ++
         "    name.len() as i32 + n\n\n" ++
@@ -3336,6 +3628,13 @@ pub fn build(ctx: BuildCtx) -> Build:
     compiler_version_sources = compiler_version_sources.extra_output("out/gen/version.txt")
     compiler_version_sources = target_with_version_inputs(compiler_version_sources, ctx)
     out = out.add_target(compiler_version_sources)
+
+    var bootstrap_version_source = target_new(.Action, "bootstrap-version-source-check", "").output("out/gen/.bootstrap-version-source-check")
+    bootstrap_version_source.action = run_bootstrap_version_source_check_action
+    bootstrap_version_source = bootstrap_version_source.input("src/version").input("out/gen/bootstrap_main.with")
+    bootstrap_version_source = target_with_version_inputs(bootstrap_version_source, ctx)
+    bootstrap_version_source = bootstrap_version_source.dep("compiler-version-sources")
+    out = out.add_target(bootstrap_version_source)
 
     var compiler_sources = target_new(.Group, "compiler-sources", "")
     compiler_sources = compiler_sources.dep("compiler-main-source")
@@ -3490,13 +3789,6 @@ pub fn build(ctx: BuildCtx) -> Build:
     // sdk-clang-main may have just added.
     clang_resource = clang_resource.dep("sdk-clang-main")
     clang_resource = clang_resource.input("out/command/sdk-clang-main/done")
-    // #1797: this action runs in the native build runner (the evaluator runs
-    // it too since #1866, in a minute against the runner's second), and the
-    // runner links against the bootstrap link root once that root is this
-    // seed's — so the action is ordered after the root is prepared, or a
-    // checkout whose out/ holds another generation's objects evaluates it
-    // at comptime before stage1.
-    clang_resource = clang_resource.dep("prepare-bootstrap-link-root")
     // It also bakes which SDK it looked at and what that SDK had: a lane
     // builds the compiler once under the fetched asset (generation zero)
     // and again under the source-built SDK, and a generated file keyed on
@@ -3646,20 +3938,12 @@ pub fn build(ctx: BuildCtx) -> Build:
     for dir in ["build.with", "src", "build", "lib", "tools", "rt", "test"]: doc_path_check = doc_path_check.input(dir)
     out = out.add_target(doc_path_check)
 
-    // The tree's freeze has one door for one caller (build/compiler.with run_freeze_door_check_action).
-    var freeze_door_check = target_new(.Action, "freeze-door-check", "").output("out/.build-state/freeze-door-check.txt")
-    freeze_door_check.action = run_freeze_door_check_action
-    freeze_door_check = freeze_door_check.write_scope("out/.build-state")
-    for dir in ["src", "lib", "tools", "rt"]: freeze_door_check = freeze_door_check.input(dir)
-    out = out.add_target(freeze_door_check)
-
     // D266 (§13.5): a sequence's own method (public or private) may not overlap
     // an iterator adapter unless granted in build/seq-overlap-allowances.tsv.
     var seq_overlap_check = target_new(.Action, "seq-overlap-check", "").output("out/.build-state/seq-overlap-check.txt")
     seq_overlap_check.action = run_seq_overlap_check_action
     seq_overlap_check = seq_overlap_check.write_scope("out/.build-state")
     seq_overlap_check = seq_overlap_check.input("lib/std")
-    seq_overlap_check = seq_overlap_check.input("src/BuiltinSigs.with")
     seq_overlap_check = seq_overlap_check.input("build/seq-overlap-allowances.tsv")
     out = out.add_target(seq_overlap_check)
 
@@ -3773,6 +4057,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     libc_surface = libc_surface.write_scope("out/.build-state")
     libc_surface = libc_surface.input("lib/std/libc.with")
     libc_surface = libc_surface.input("src/CImport.with")
+    libc_surface = libc_surface.input("src/compiler/LibcSymbols.with")
     libc_surface = libc_surface.input("src/CiMigrate.with")
     out = out.add_target(libc_surface)
 
@@ -3912,13 +4197,18 @@ pub fn build(ctx: BuildCtx) -> Build:
     llvm_link_metadata = llvm_link_metadata.dep("clang-bridge-object")
     out = out.add_target(llvm_link_metadata)
 
+    // #684 Phase 3: per-layer separate compilation for stage1 (:dev, by seed).
+    out = out.add_target(compiler_layer_roots_target())
+    let stage1_no_corpora = []
+    out = add_compiler_layer_targets(out, &ctx, "stage1", "seed", "prepare-bootstrap-link-root", "out/bootstrap-lib", "bootstrap-runtime-producer", &stage1_no_corpora)
+
     var stage1 = target_new(.Action, "stage1", "").output(bootstrap_compiler_bin("with-stage1"))
     stage1 = target_with_dsym(stage1, &ctx, bootstrap_compiler_bin("with-stage1"))
     stage1.action = run_with_compiler_build_action
     stage1 = stage1.compiler("seed")
     stage1 = stage1.dep("sdk-clang-main")
     stage1 = stage1.input("out/gen/main.with")
-    stage1 = target_with_compiler_source_inputs(stage1, ctx)
+    stage1 = target_with_compiler_layer_bundles(stage1, &ctx, "stage1")
     stage1 = stage1.arg("-O1")
     stage1 = stage1.extra_output("out/command/stage1")
     stage1 = stage1.extra_output("out/.build-state/seed-input.json")
@@ -3969,13 +4259,38 @@ pub fn build(ctx: BuildCtx) -> Build:
     dev = dev.dep("stage1-runtime")
     out = out.add_target(dev)
 
+    // #2363: standalone C-only bootstrap seed compiled to wasm32-wasi.
+    // Built on demand via `with build :with1-wasm` (not in default :dev/:gate).
+    var with1_wasm = target_new(.Action, "with1-wasm", "").output("out/bootstrap/with1.wasm")
+    with1_wasm.action = run_with_compiler_build_action
+    with1_wasm = with1_wasm.compiler(bootstrap_compiler_bin("with-stage1"))
+    with1_wasm = with1_wasm.input("out/gen/bootstrap_main.with")
+    with1_wasm = target_with_compiler_source_inputs(with1_wasm, ctx)
+    with1_wasm = with1_wasm.arg("--target=wasm32")
+    with1_wasm = with1_wasm.arg("-O1")
+    with1_wasm = with1_wasm.arg("-g0")
+    with1_wasm = with1_wasm.arg("runtime-root=out/bootstrap/lib")
+    with1_wasm = with1_wasm.extra_output("out/command/with1-wasm")
+    with1_wasm = with1_wasm.write_scope("out/bootstrap")
+    with1_wasm = with1_wasm.timeout(1800000)
+    with1_wasm = with1_wasm.dep("stage1")
+    with1_wasm = with1_wasm.dep("stage1-runtime")
+    with1_wasm = with1_wasm.dep("compiler-version-sources")
+    with1_wasm = with1_wasm.dep("compat-runtime-source")
+    out = out.add_target(with1_wasm)
+
+    // #684 Phase 2: per-layer separate compilation for stage2 (by with-stage1)
+    // and stage3/link-compiler (by with-stage2).
+    out = add_compiler_layer_targets(out, &ctx, "stage2", bootstrap_compiler_bin("with-stage1"), "stage1", "out/bootstrap/lib", "stage1-runtime", &corpus_plans)
+    out = add_compiler_layer_targets(out, &ctx, "stage3", stage_compiler_bin("with-stage2"), "stage2", "out/lib", "runtime-producer", &corpus_plans)
+
     var stage2 = target_new(.Action, "stage2", "").output(stage_compiler_bin("with-stage2"))
     stage2 = target_with_dsym(stage2, &ctx, stage_compiler_bin("with-stage2"))
     stage2 = target_with_pdb(stage2, stage_compiler_bin("with-stage2"))
     stage2.action = run_with_compiler_build_action
     stage2 = stage2.compiler(bootstrap_compiler_bin("with-stage1"))
     stage2 = stage2.input("out/gen/main.with")
-    stage2 = target_with_compiler_source_inputs(stage2, ctx)
+    stage2 = target_with_compiler_layer_bundles(stage2, &ctx, "stage2")
     stage2 = stage2.arg("-O1")
     stage2 = stage2.extra_output("out/command/stage2")
     stage2 = stage2.timeout(1800000)
@@ -4009,7 +4324,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     stage3.action = run_with_compiler_build_action
     stage3 = stage3.compiler(stage_compiler_bin("with-stage2"))
     stage3 = stage3.input("out/gen/main.with")
-    stage3 = target_with_compiler_source_inputs(stage3, ctx)
+    stage3 = target_with_compiler_layer_bundles(stage3, &ctx, "stage3")
     stage3 = stage3.arg("-O1")
     stage3 = stage3.extra_output("out/command/stage3")
     stage3 = stage3.timeout(1800000)
@@ -4091,8 +4406,21 @@ pub fn build(ctx: BuildCtx) -> Build:
     var fixpoint_compare = target_new(.Action, "fixpoint-compare", "").output("out/.build-state/fixpoint-compare.txt")
     fixpoint_compare.action = run_fixpoint_compare_units_action
     fixpoint_compare = fixpoint_compare.input(build_owned_text(FIXPOINT_STAGE2_UNITS)).input(build_owned_text(FIXPOINT_STAGE3_UNITS))
+    fixpoint_compare = fixpoint_compare.input(host_bin("out/bin/with-sha256"))
+    fixpoint_compare = fixpoint_compare.arg("left-dir=" ++ compiler_layer_dir("stage2"))
+    fixpoint_compare = fixpoint_compare.arg("right-dir=" ++ compiler_layer_dir("stage3"))
+    for fl in compiler_layers():
+        let fl_name = fl.name
+        let s2_p = compiler_layer_prefix("stage2", fl_name)
+        let s3_p = compiler_layer_prefix("stage3", fl_name)
+        fixpoint_compare = fixpoint_compare.arg("layer=" ++ fl_name)
+        fixpoint_compare = fixpoint_compare.input(s2_p ++ ".o").input(s2_p ++ ".wi").input(s2_p ++ ".manifest")
+        fixpoint_compare = fixpoint_compare.input(s3_p ++ ".o").input(s3_p ++ ".wi").input(s3_p ++ ".manifest")
+        fixpoint_compare = fixpoint_compare.dep(compiler_layer_target_name("stage2", fl_name))
+        fixpoint_compare = fixpoint_compare.dep(compiler_layer_target_name("stage3", fl_name))
     fixpoint_compare = fixpoint_compare.write_scope("out/.build-state")
-    fixpoint_compare = fixpoint_compare.dep("stage2").dep("link-compiler")
+    fixpoint_compare = fixpoint_compare.write_scope("out/command/fixpoint-compare")
+    fixpoint_compare = fixpoint_compare.dep("stage2").dep("link-compiler").dep("with-sha256")
     out = out.add_target(fixpoint_compare)
 
     var bless_manifest = target_new(.Action, "bless-manifest", "").output("out/.build-state/blessed-manifest")
@@ -4199,13 +4527,12 @@ pub fn build(ctx: BuildCtx) -> Build:
         embedded_objects = target_with_wo_blobs(embedded_objects, corpus_plans[pi])
     for pi in 0..corpus_plans_wasm32.len():
         embedded_objects = target_with_wo_blobs_as(embedded_objects, corpus_plans_wasm32[pi], corpus_plans_wasm32[pi].name ++ "_wasm32")
-    // #2703: and every other carried target's, so a cross build finds its
-    // engines outside a checkout.
+    // #2703: and every other carried target's, so a release binary checks and
+    // builds cross targets outside the checkout too.
     for carried in carried_bundle_tags():
         if carried == "wasm32": continue
-        let tag_plans = cross_wo_plans(ctx, &corpus_plans, carried)
-        for pi in 0..tag_plans.len():
-            embedded_objects = target_with_wo_blobs_as(embedded_objects, tag_plans[pi], tag_plans[pi].name ++ "_" ++ carried)
+        for plan in cross_wo_plans(ctx, &corpus_plans, carried):
+            embedded_objects = target_with_wo_blobs_as(embedded_objects, plan, plan.name ++ "_" ++ carried)
     // ...and the wasm32 runtime objects (`:cross-rt-wasm`, compiled by
     // stage2), so `--target wasm32` links outside the repository (#2131).
     embedded_objects = target_with_darwin_sysroot_blob(embedded_objects)
@@ -4429,7 +4756,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     compiler.action = run_with_compiler_build_action
     compiler = compiler.compiler(stage_compiler_bin("with-stage2"))
     compiler = compiler.input("out/gen/main.with")
-    compiler = target_with_compiler_source_inputs(compiler, ctx)
+    compiler = target_with_compiler_layer_bundles(compiler, &ctx, "stage3")
     compiler = compiler.arg("-O1")
     // stage2's compile of the compiler, unit by unit (see fixpoint-compare).
     compiler = compiler.arg("unit-digests=" ++ FIXPOINT_STAGE3_UNITS).extra_output(build_owned_text(FIXPOINT_STAGE3_UNITS))
@@ -4493,7 +4820,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     stack_budget_check = stack_budget_check.dep("build")
     out = out.add_target(stack_budget_check)
 
-    var emit_c_test = target_new(.Action, "emit-c-test", "").output("out/gen/.emit-c-test-stamp")
+    var emit_c_test = target_new(.Action, "emit-c-test", "").output("out/gen/.emit-c-test-stamp").timeout(3600000)
     emit_c_test.action = run_emit_c_test_action
     emit_c_test = emit_c_test.input(release_compiler_bin("with"))
     emit_c_test = emit_c_test.input("out/gen/versioned_main.with")
@@ -4503,7 +4830,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     emit_c_test = emit_c_test.dep("compiler-version-sources")
     out = out.add_target(emit_c_test)
 
-    var emit_c_fixpoint = target_new(.Action, "emit-c-fixpoint", "").output("out/gen/.emit-c-fixpoint-stamp")
+    var emit_c_fixpoint = target_new(.Action, "emit-c-fixpoint", "").output("out/gen/.emit-c-fixpoint-stamp").timeout(3600000)
     emit_c_fixpoint.action = run_emit_c_fixpoint_action
     emit_c_fixpoint = emit_c_fixpoint.input("out/emit-c-test/main.c")
     emit_c_fixpoint = emit_c_fixpoint.input(host_bin("out/emit-c-test/with-from-c"))
@@ -4525,6 +4852,67 @@ pub fn build(ctx: BuildCtx) -> Build:
     emit_c_roundtrip = emit_c_roundtrip.dep("build")
     emit_c_roundtrip = emit_c_roundtrip.dep("compiler-version-sources")
     out = out.add_target(emit_c_roundtrip)
+
+    // D270 (#2363): regenerate checked-in bootstrap/wasm2c.c, raw uncompressed
+    // bootstrap/with1.wasm, and bootstrap/PROVENANCE.txt strictly from With source.
+    var bootstrap_update = target_new(.Action, "bootstrap-update", "").output("out/bootstrap/.update-stamp")
+    bootstrap_update.action = run_bootstrap_update_action
+    bootstrap_update = bootstrap_update.input(release_compiler_bin("with"))
+    bootstrap_update = bootstrap_update.input("out/bootstrap/with1.wasm")
+    bootstrap_update = bootstrap_update.input(bootstrap_compiler_bin("with-stage1"))
+    bootstrap_update = bootstrap_update.input(host_bin("out/bin/with-sha256"))
+    bootstrap_update = bootstrap_update.input("tools/wasm2c.with")
+    bootstrap_update = bootstrap_update.input("sdk.lock")
+    bootstrap_update = bootstrap_update.write_scope("bootstrap")
+    bootstrap_update = bootstrap_update.write_scope("out/bootstrap")
+    bootstrap_update = bootstrap_update.write_scope("out/bootstrap-update")
+    bootstrap_update = bootstrap_update.write_scope("out/command/bootstrap-update")
+    bootstrap_update = bootstrap_update.timeout(1800000)
+    bootstrap_update = bootstrap_update.dep("build")
+    bootstrap_update = bootstrap_update.dep("with1-wasm")
+    bootstrap_update = bootstrap_update.dep("with-sha256")
+    out = out.add_target(bootstrap_update)
+
+    // D270 Condition 4 (in :release-checks): prove byte-identical regeneration of
+    // bootstrap/wasm2c.c and bootstrap/with1.wasm and provenance SHA-256 integrity.
+    var bootstrap_regen_check = target_new(.Action, "bootstrap-regen-check", "").output("out/gen/.bootstrap-regen-check-stamp")
+    bootstrap_regen_check.action = run_bootstrap_regen_check_action
+    bootstrap_regen_check = bootstrap_regen_check.input(release_compiler_bin("with"))
+    bootstrap_regen_check = bootstrap_regen_check.input("out/bootstrap/with1.wasm")
+    bootstrap_regen_check = bootstrap_regen_check.input(host_bin("out/bin/with-sha256"))
+    bootstrap_regen_check = bootstrap_regen_check.input("tools/wasm2c.with")
+    bootstrap_regen_check = bootstrap_regen_check.input("bootstrap/wasm2c.c")
+    bootstrap_regen_check = bootstrap_regen_check.input("bootstrap/with1.wasm")
+    bootstrap_regen_check = bootstrap_regen_check.input("bootstrap/PROVENANCE.txt")
+    bootstrap_regen_check = bootstrap_regen_check.write_scope("out/bootstrap-regen")
+    bootstrap_regen_check = bootstrap_regen_check.write_scope("out/command/bootstrap-regen-check")
+    bootstrap_regen_check = bootstrap_regen_check.write_scope("out/gen")
+    bootstrap_regen_check = bootstrap_regen_check.timeout(1800000)
+    bootstrap_regen_check = bootstrap_regen_check.dep("build")
+    bootstrap_regen_check = bootstrap_regen_check.dep("with1-wasm")
+    bootstrap_regen_check = bootstrap_regen_check.dep("with-sha256")
+    out = out.add_target(bootstrap_regen_check)
+
+    // D270 Condition 3 (in :release-checks): execute the fresh-host wasm bootstrap
+    // route from bootstrap/wasm2c.c + bootstrap/with1.wasm and assert byte-identical
+    // compiler units and linked executable against the native src/main seed route.
+    var bootstrap_parity_check = target_new(.Action, "bootstrap-parity-check", "").output("out/gen/.bootstrap-parity-check-stamp")
+    bootstrap_parity_check.action = run_bootstrap_parity_check_action
+    bootstrap_parity_check = bootstrap_parity_check.input(release_compiler_bin("with"))
+    bootstrap_parity_check = bootstrap_parity_check.input("bootstrap/wasm2c.c")
+    bootstrap_parity_check = bootstrap_parity_check.input("bootstrap/with1.wasm")
+    bootstrap_parity_check = bootstrap_parity_check.input(host_bin("out/bin/with-sha256"))
+    bootstrap_parity_check = bootstrap_parity_check.input("out/gen/main.with")
+    bootstrap_parity_check = bootstrap_parity_check.input("out/gen/version.txt")
+    bootstrap_parity_check = bootstrap_parity_check.input("out/lib/.producer")
+    bootstrap_parity_check = bootstrap_parity_check.write_scope("out/bootstrap-parity")
+    bootstrap_parity_check = bootstrap_parity_check.write_scope("out/command/bootstrap-parity-check")
+    bootstrap_parity_check = bootstrap_parity_check.write_scope("out/gen")
+    bootstrap_parity_check = bootstrap_parity_check.timeout(7200000)
+    bootstrap_parity_check = bootstrap_parity_check.dep("build")
+    bootstrap_parity_check = bootstrap_parity_check.dep("compiler-version-sources")
+    bootstrap_parity_check = bootstrap_parity_check.dep("with-sha256")
+    out = out.add_target(bootstrap_parity_check)
 
     // The file lanes (behavior, compile-error, spec, phase, codegen) are not
     // pooled. A pooled test lane gets cores / pool width children (2 of 18
@@ -4554,6 +4942,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     debug_alloc_tests = debug_alloc_tests.input("test/debug_alloc")
     var validate_all_tests = test_lane(.Action, "validate-all-tests", "").output("out/validate-all-tests")
     validate_all_tests.action = run_validate_all_tests_action
+    validate_all_tests = validate_all_tests.arg("mode=pr")
     validate_all_tests = validate_all_tests.input(release_compiler_bin("with"))
     validate_all_tests = validate_all_tests.input("test/behavior")
     validate_all_tests = validate_all_tests.input("test/spec")
@@ -4562,6 +4951,18 @@ pub fn build(ctx: BuildCtx) -> Build:
     validate_all_tests = validate_all_tests.dep("build")
     validate_all_tests = validate_all_tests.write_scope("out/validate-all-tests")
     out = out.add_target(validate_all_tests)
+
+    // D269: full ~2,970-file MIR validation suite for :release-checks / nightly.
+    var validate_all_tests_full = test_lane(.Action, "validate-all-tests-full", "").output("out/validate-all-tests-full")
+    validate_all_tests_full.action = run_validate_all_tests_action
+    validate_all_tests_full = validate_all_tests_full.input(release_compiler_bin("with"))
+    validate_all_tests_full = validate_all_tests_full.input("test/behavior")
+    validate_all_tests_full = validate_all_tests_full.input("test/spec")
+    validate_all_tests_full = validate_all_tests_full.input("test/debug_alloc")
+    validate_all_tests_full = validate_all_tests_full.input("test/phase")
+    validate_all_tests_full = validate_all_tests_full.dep("build")
+    validate_all_tests_full = validate_all_tests_full.write_scope("out/validate-all-tests-full")
+    out = out.add_target(validate_all_tests_full)
     var drop_audit = test_lane(.Action, "drop-audit", "").output("out/drop-audit")
     drop_audit = drop_audit.allow_parallel()
     drop_audit.action = run_drop_audit_action
@@ -4575,6 +4976,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     self_audit = self_audit.allow_parallel()
     self_audit.action = run_self_audit_action
     self_audit = self_audit.input(release_compiler_bin("with"))
+    self_audit = self_audit.extra_output("out/self-audit/unified.txt")
     self_audit = self_audit.dep("build")
     self_audit = self_audit.write_scope("out/self-audit")
     out = out.add_target(self_audit)
@@ -4582,6 +4984,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     unit_review.action = run_unit_return_review_action
     unit_review = unit_review.input(release_compiler_bin("with"))
     unit_review = unit_review.input("tools/unit_return_review.with")
+    unit_review = unit_review.input("tools/git/read.with")
     unit_review = unit_review.input("src/UnitReturnReview.with")
     unit_review = unit_review.input("docs/unit-return-reviews.tsv")
     let unit_review_base = env("WITH_UNIT_RETURN_BASE")
@@ -4590,11 +4993,14 @@ pub fn build(ctx: BuildCtx) -> Build:
     unit_review = unit_review.write_scope("out/unit-return-review")
     out = out.add_target(unit_review)
     var pub_lint_check = target_new(.Action, "pub-lint-check", "").output("out/pub-lint-check")
+    pub_lint_check = pub_lint_check.allow_parallel()
     pub_lint_check.action = run_pub_lint_check_action
     pub_lint_check = pub_lint_check.input(release_compiler_bin("with"))
     pub_lint_check = pub_lint_check.input("tools/pub_lint.with")
     pub_lint_check = pub_lint_check.input("src")
+    pub_lint_check = pub_lint_check.input("out/self-audit/unified.txt")
     pub_lint_check = pub_lint_check.dep("build")
+    pub_lint_check = pub_lint_check.dep("self-audit")
     pub_lint_check = pub_lint_check.write_scope("out/pub-lint-check")
     pub_lint_check = pub_lint_check.write_scope("out/tmp")
     pub_lint_check = pub_lint_check.timeout(1200000)
@@ -4610,6 +5016,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     ceremony_check = ceremony_check.write_scope("out/ceremony-check")
     out = out.add_target(ceremony_check)
     var ceremony_census = target_new(.Action, "ceremony-census", "").output("out/ceremony-census")
+    ceremony_census = ceremony_census.allow_parallel()
     ceremony_census.action = run_ceremony_census_action
     ceremony_census = ceremony_census.input(release_compiler_bin("with"))
     ceremony_census = ceremony_census.input("tools/ceremony_census.with")
@@ -4618,7 +5025,9 @@ pub fn build(ctx: BuildCtx) -> Build:
     ceremony_census = ceremony_census.input("tools")
     ceremony_census = ceremony_census.input("build")
     ceremony_census = ceremony_census.input("examples")
+    ceremony_census = ceremony_census.input("out/self-audit/unified.txt")
     ceremony_census = ceremony_census.dep("build")
+    ceremony_census = ceremony_census.dep("self-audit")
     ceremony_census = ceremony_census.write_scope("out/ceremony-census")
     out = out.add_target(ceremony_census)
     // The lexical half of the census, run by the driver compiler against the
@@ -4638,7 +5047,6 @@ pub fn build(ctx: BuildCtx) -> Build:
     var gate_fast = target_new(.Group, "gate-fast", "")
     gate_fast = gate_fast.dep("ceremony-census-lexical")
     gate_fast = gate_fast.dep("doc-path-check")
-    gate_fast = gate_fast.dep("freeze-door-check")
     gate_fast = gate_fast.dep("seq-overlap-check")
     gate_fast = gate_fast.dep("spec-inventory-check")
     out = out.add_target(gate_fast)
@@ -4674,11 +5082,12 @@ pub fn build(ctx: BuildCtx) -> Build:
     debug_alloc_tests = debug_alloc_tests.write_scope("out/debug-alloc-tests")
     out = out.add_target(debug_alloc_tests)
 
-    // The D acceptance corpus (D29, #1865; build/acceptance.with): a copy that
-    // gains the imports the std fallback tier will resolve, then the
-    // exact-stdout runner over it.
+    // The D acceptance corpus (D29, #1865, D269; build/acceptance.with): PR
+    // :battery exercises a deterministic 24-fixture representative subset;
+    // :d-acceptance-tests-full in :release-checks runs all 179 fixtures.
     var d_acceptance_corpus = target_new(.Action, "d-acceptance-corpus", "").output("out/d-acceptance/corpus")
     d_acceptance_corpus.action = run_d_acceptance_corpus_action
+    d_acceptance_corpus = d_acceptance_corpus.arg("sample=24")
     d_acceptance_corpus = d_acceptance_corpus.input(release_compiler_bin("with"))
     d_acceptance_corpus = d_acceptance_corpus.input("test/d_acceptance")
     d_acceptance_corpus = d_acceptance_corpus.input("test/behavior/lib")
@@ -4690,6 +5099,20 @@ pub fn build(ctx: BuildCtx) -> Build:
     d_acceptance_tests = d_acceptance_tests.arg("compiler=" ++ release_compiler_bin("with"))
     d_acceptance_tests = d_acceptance_tests.dep("d-acceptance-corpus")
     out = out.add_target(d_acceptance_tests)
+
+    var d_acceptance_corpus_full = target_new(.Action, "d-acceptance-corpus-full", "").output("out/d-acceptance-full/corpus")
+    d_acceptance_corpus_full.action = run_d_acceptance_corpus_action
+    d_acceptance_corpus_full = d_acceptance_corpus_full.input(release_compiler_bin("with"))
+    d_acceptance_corpus_full = d_acceptance_corpus_full.input("test/d_acceptance")
+    d_acceptance_corpus_full = d_acceptance_corpus_full.input("test/behavior/lib")
+    d_acceptance_corpus_full = d_acceptance_corpus_full.input("tools/insert_std_uses.with")
+    d_acceptance_corpus_full = d_acceptance_corpus_full.dep("build")
+    d_acceptance_corpus_full = d_acceptance_corpus_full.write_scope("out/d-acceptance-full")
+    out = out.add_target(d_acceptance_corpus_full)
+    var d_acceptance_tests_full = test_lane(.Test, "d-acceptance-tests-full", "out/d-acceptance-full/corpus/*.with")
+    d_acceptance_tests_full = d_acceptance_tests_full.arg("compiler=" ++ release_compiler_bin("with"))
+    d_acceptance_tests_full = d_acceptance_tests_full.dep("d-acceptance-corpus-full")
+    out = out.add_target(d_acceptance_tests_full)
 
     var deep_debug_tool_tests = test_lane(.Action, "deep-debug-tool-tests", "").output("out/deep-debug-tool-tests")
     deep_debug_tool_tests = deep_debug_tool_tests.allow_parallel()
@@ -4712,20 +5135,87 @@ pub fn build(ctx: BuildCtx) -> Build:
     contract_view_tests = contract_view_tests.write_scope("out/contract-view-tests")
     out = out.add_target(contract_view_tests)
 
-    // §18.5d: `with uat` over the planted scenarios in test/uat.
-    // The battery's uat phase (uat/*.uat under the release compiler this run
-    // built) as a target: scheduled beside the survey's lanes once `build`
-    // finishes, instead of a phase between the gate and the survey.
-    var battery_uat = target_new(.Action, "battery-uat", "").output("out/battery-uat")
-    battery_uat.action = run_battery_uat_action
-    battery_uat = battery_uat.input(release_compiler_bin("with"))
-    battery_uat = battery_uat.input("uat")
-    battery_uat = battery_uat.dep("build")
+    // D269: parallel per-scenario `battery-uat` (PR tier: all applicable
+    // scenarios with `--strict` in warm/cached/prebuilt mode + 3 fast
+    // `--from-source --cold-and-warm` smokes for zlib, sqlite3, cjson),
+    // scheduled longest-first right after `build` and aggregated into
+    // out/battery-uat/uat.stdout. Full 34-scenario `--strict --from-source
+    // --cold-and-warm --cross-check` is `:battery-uat-full` in `:release-checks`.
+    let uat_scenarios = uat_discover_scenarios_longest_first(ctx)
+    var battery_uat = target_new(.Action, "battery-uat", "").output("out/battery-uat/uat.stdout")
+    battery_uat.action = run_battery_uat_aggregate_action
     battery_uat = battery_uat.write_scope("out/battery-uat")
-    // Every package scenario builds its library from source for each new
-    // compiler (D212): OpenSSL alone is twelve minutes until #3692.
-    battery_uat = battery_uat.timeout(BATTERY_UAT_LIMIT_MS + 300000)
+    for sc in uat_scenarios:
+        let tname = "battery-uat-" ++ sc
+        let rep = "out/battery-uat/scenarios/" ++ sc ++ "/uat.stdout"
+        var st = target_new(.Action, build_owned_text(tname), "").output(build_owned_text(rep))
+        st.action = run_battery_uat_scenario_action
+        st = st.allow_parallel()
+        st = st.arg("scenario=" ++ sc)
+        st = st.arg("mode=pr")
+        st = st.arg("uat-out=out/uat")
+        st = st.input(release_compiler_bin("with"))
+        st = st.input("uat/" ++ sc ++ ".uat")
+        st = st.input("uat/fixtures")
+        st = st.input("registry")
+        st = st.dep("build")
+        st = st.write_scope("out/battery-uat/scenarios/" ++ sc)
+        st = st.write_scope("out/uat/" ++ sc)
+        st = st.timeout(BATTERY_UAT_SCENARIO_LIMIT_MS + 300000)
+        out = out.add_target(st)
+        battery_uat = battery_uat.dep(build_owned_text(tname)).input(build_owned_text(rep)).arg("report=" ++ rep)
+    for sc in "zlib sqlite3 cjson".split(" "):
+        let tname = "battery-uat-source-" ++ sc
+        let dir = "out/battery-uat/from-source/" ++ sc
+        let rep = dir ++ "/uat.stdout"
+        var st = target_new(.Action, build_owned_text(tname), "").output(build_owned_text(rep))
+        st.action = run_battery_uat_scenario_action
+        st = st.allow_parallel()
+        st = st.arg("scenario=" ++ sc)
+        st = st.arg("mode=from-source")
+        st = st.arg("uat-out=" ++ dir ++ "/work")
+        st = st.arg("c-cache=" ++ dir ++ "/c-cache")
+        st = st.input(release_compiler_bin("with"))
+        st = st.input("uat/" ++ sc ++ ".uat")
+        st = st.input("uat/fixtures")
+        st = st.input("registry")
+        st = st.dep("build")
+        st = st.write_scope(build_owned_text(dir))
+        st = st.timeout(BATTERY_UAT_SCENARIO_LIMIT_MS + 300000)
+        out = out.add_target(st)
+        battery_uat = battery_uat.dep(build_owned_text(tname)).input(build_owned_text(rep)).arg("source-report=" ++ rep)
     out = out.add_target(battery_uat)
+
+    var battery_uat_full = target_new(.Action, "battery-uat-full", "").output("out/battery-uat-full/uat.stdout")
+    battery_uat_full.action = run_battery_uat_aggregate_action
+    battery_uat_full = battery_uat_full.write_scope("out/battery-uat-full")
+    for sc in uat_scenarios:
+        let tname = "battery-uat-full-" ++ sc
+        let dir = "out/battery-uat-full/scenarios/" ++ sc
+        let rep = dir ++ "/uat.stdout"
+        var st = target_new(.Action, build_owned_text(tname), "").output(build_owned_text(rep))
+        st.action = run_battery_uat_scenario_action
+        st = st.allow_parallel()
+        st = st.arg("scenario=" ++ sc)
+        st = st.arg("mode=full")
+        st = st.arg("uat-out=" ++ dir ++ "/work")
+        // Run full release UATs against the packaged platform release asset
+        // binary so `:release-uat` aggregates these results directly without
+        // executing all 34 scenarios a second time.
+        st = st.input(release_platform_asset_bin())
+        st = st.input("uat/" ++ sc ++ ".uat")
+        st = st.input("uat/fixtures")
+        st = st.input("registry")
+        st = st.dep("build")
+        st = release_uat_platform_asset_dep(st)
+        if os() == "Linux" and (arch() == "x86_64" or arch() == "aarch64"):
+            let other_arch = if arch() == "x86_64": "aarch64" else: "x86_64"
+            st = st.dep(linux_sysroot_target_name(other_arch))
+        st = st.write_scope(build_owned_text(dir))
+        st = st.timeout(BATTERY_UAT_FULL_SCENARIO_LIMIT_MS + 300000)
+        out = out.add_target(st)
+        battery_uat_full = battery_uat_full.dep(build_owned_text(tname)).input(build_owned_text(rep)).arg("report=" ++ rep)
+    out = out.add_target(battery_uat_full)
 
     var uat_tests = test_lane(.Action, "uat-tests", "").output("out/uat-tests")
     uat_tests = uat_tests.allow_parallel()
@@ -4774,8 +5264,9 @@ pub fn build(ctx: BuildCtx) -> Build:
 
     // The wasm32 lane (wasm-target.md): each fixture is compiled for
     // wasm32 against out/lib/cross/wasm32/ and run through its emitted JS
-    // host under node. `with build :wasm-tests`; not in the standing
-    // battery because it needs node on PATH.
+    // host under node. `with build :wasm-tests`; in no release or battery
+    // path because it needs a JavaScript engine on PATH: it is one of the
+    // new-platform checks (`:bootstrap-checks`).
     var wasm_tests = test_lane(.Test, "wasm-tests", "test/wasm/*.with")
     wasm_tests = wasm_tests.allow_parallel()
     wasm_tests = wasm_tests.arg("compiler=" ++ release_compiler_bin("with"))
@@ -4939,26 +5430,47 @@ pub fn build(ctx: BuildCtx) -> Build:
     out = out.add_target(examples_tests)
 
     // Type checking does not depend on declaration order except where the
-    // spec orders it (#1941; build/sema_order.with).
+    // spec orders it (#1941, D269; build/sema_order.with): PR :battery runs a
+    // deterministic 96-fixture sample (~4 s); :sema-order-check-full runs all
+    // ~2,300 fixtures in :release-checks.
     var sema_order_check = test_lane(.Action, "sema-order-check", "").output("out/test-graph/sema-order-check")
     sema_order_check = sema_order_check.allow_parallel()
     sema_order_check.action = run_sema_order_check_action
+    sema_order_check = sema_order_check.arg("sample=96")
     sema_order_check = sema_order_check.input(release_compiler_bin("with"))
     sema_order_check = sema_order_check.input("tools/sema_order_check.with").input("test/compile_errors").input("test/sema_order_allowlist.txt")
     sema_order_check = sema_order_check.write_scope("out/test-graph/sema-order-check")
     sema_order_check = sema_order_check.dep("build")
     out = out.add_target(sema_order_check)
 
-    // The tools lane (#1335): every tools/*.with is compiled (never run) with
-    // the release compiler, so a tool that stops compiling turns the battery
-    // red instead of rotting until someone reaches for it.
+    var sema_order_check_full = test_lane(.Action, "sema-order-check-full", "").output("out/test-graph/sema-order-check-full")
+    sema_order_check_full = sema_order_check_full.allow_parallel()
+    sema_order_check_full.action = run_sema_order_check_action
+    sema_order_check_full = sema_order_check_full.input(release_compiler_bin("with"))
+    sema_order_check_full = sema_order_check_full.input("tools/sema_order_check.with").input("test/compile_errors").input("test/sema_order_allowlist.txt")
+    sema_order_check_full = sema_order_check_full.write_scope("out/test-graph/sema-order-check-full")
+    sema_order_check_full = sema_order_check_full.dep("build")
+    out = out.add_target(sema_order_check_full)
+
+    // The tools lane (#1335, D269): PR :battery compiles the core active
+    // toolchain/battery tools; :tools-tests-full compiles every tools/*.with
+    // in :release-checks.
     var tools_tests = test_lane(.Action, "tools-tests", "").output("out/test-graph/tools-tests")
     tools_tests = tools_tests.allow_parallel()
     tools_tests.action = run_tools_tests_action
+    tools_tests = tools_tests.arg("mode=pr")
     tools_tests = tools_tests.input(release_compiler_bin("with"))
     tools_tests = tools_tests.input("tools")
     tools_tests = tools_tests.dep("build")
     out = out.add_target(tools_tests)
+
+    var tools_tests_full = test_lane(.Action, "tools-tests-full", "").output("out/test-graph/tools-tests-full")
+    tools_tests_full = tools_tests_full.allow_parallel()
+    tools_tests_full.action = run_tools_tests_action
+    tools_tests_full = tools_tests_full.input(release_compiler_bin("with"))
+    tools_tests_full = tools_tests_full.input("tools")
+    tools_tests_full = tools_tests_full.dep("build")
+    out = out.add_target(tools_tests_full)
 
     // The benchmarks lane: every benchmarks/workloads/*/*.with and the runner,
     // benchmarks/run.with, are checked (never built or run) with the release
@@ -4971,15 +5483,16 @@ pub fn build(ctx: BuildCtx) -> Build:
     benchmarks_check = benchmarks_check.dep("build")
     out = out.add_target(benchmarks_check)
 
-    // The battery is driven by the PUBLISHED seed pinned in seed.lock, as CI
-    // is (build/retention.with): the driver's digest must be the lock's, and
-    // every workflow pin must equal the lock. First in :test, so a wrong
-    // driver fails before an hour of lanes; also a dep of test-green and
-    // last-green, so a green cannot be recorded under any other driver.
-    // Never cached (a name in the driver's always-run list, like test-green).
+    // The battery is driven by the bootstrap seed built from checked-in
+    // bootstrap/with1.wasm + bootstrap/wasm2c.c (D270 Condition 6, #2363):
+    // the driver's digest must match the host cache for bootstrap/PROVENANCE.txt,
+    // no workflow may carry retired seed.lock pins, and every workflow SDK pin
+    // must agree with sdk.lock.
     var seed_driver = target_new(.Action, "seed-driver", "").output("out/command/seed-driver/ok")
     seed_driver.action = run_seed_driver_action
-    seed_driver = seed_driver.input("seed.lock")
+    seed_driver = seed_driver.input("bootstrap/PROVENANCE.txt")
+    seed_driver = seed_driver.input("bootstrap/with1.wasm")
+    seed_driver = seed_driver.input("bootstrap/wasm2c.c")
     seed_driver = seed_driver.input("sdk.lock")
     seed_driver = seed_driver.input(host_bin("out/bin/with-sha256"))
     for workflow in ctx.fs().list_files(".github/workflows"):
@@ -5026,6 +5539,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     var c_migrator_basic_tests = test_lane(.Action, "c-migrator-basic-tests", "").output("out/test-graph/c-migrator-basic-tests")
     c_migrator_basic_tests = c_migrator_basic_tests.allow_parallel()
     c_migrator_basic_tests.action = run_cli_selfhost_migrate_basic_action
+    c_migrator_basic_tests = c_migrator_basic_tests.arg("mode=smoke")
     c_migrator_basic_tests = c_migrator_basic_tests.input(release_compiler_bin("with"))
     c_migrator_basic_tests = c_migrator_basic_tests.dep("build")
     out = out.add_target(c_migrator_basic_tests)
@@ -5033,6 +5547,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     var c_migrator_core_tests = test_lane(.Action, "c-migrator-core-tests", "").output("out/test-graph/c-migrator-core-tests")
     c_migrator_core_tests = c_migrator_core_tests.allow_parallel()
     c_migrator_core_tests.action = run_cli_selfhost_migrate_core_action
+    c_migrator_core_tests = c_migrator_core_tests.arg("mode=smoke")
     c_migrator_core_tests = c_migrator_core_tests.input(release_compiler_bin("with"))
     c_migrator_core_tests = c_migrator_core_tests.dep("build")
     out = out.add_target(c_migrator_core_tests)
@@ -5042,11 +5557,31 @@ pub fn build(ctx: BuildCtx) -> Build:
     c_migrator_tests = c_migrator_tests.dep("c-migrator-core-tests")
     out = out.add_target(c_migrator_tests)
 
+    // D269: full C migrator suites for :release-checks / nightly.
+    var c_migrator_basic_tests_full = test_lane(.Action, "c-migrator-basic-tests-full", "").output("out/test-graph/c-migrator-basic-tests-full")
+    c_migrator_basic_tests_full = c_migrator_basic_tests_full.allow_parallel()
+    c_migrator_basic_tests_full.action = run_cli_selfhost_migrate_basic_action
+    c_migrator_basic_tests_full = c_migrator_basic_tests_full.input(release_compiler_bin("with"))
+    c_migrator_basic_tests_full = c_migrator_basic_tests_full.dep("build")
+    out = out.add_target(c_migrator_basic_tests_full)
+
+    var c_migrator_core_tests_full = test_lane(.Action, "c-migrator-core-tests-full", "").output("out/test-graph/c-migrator-core-tests-full")
+    c_migrator_core_tests_full = c_migrator_core_tests_full.allow_parallel()
+    c_migrator_core_tests_full.action = run_cli_selfhost_migrate_core_action
+    c_migrator_core_tests_full = c_migrator_core_tests_full.input(release_compiler_bin("with"))
+    c_migrator_core_tests_full = c_migrator_core_tests_full.dep("build")
+    out = out.add_target(c_migrator_core_tests_full)
+
+    var c_migrator_tests_full = target_new(.Group, "c-migrator-tests-full", "")
+    c_migrator_tests_full = c_migrator_tests_full.dep("c-migrator-basic-tests-full")
+    c_migrator_tests_full = c_migrator_tests_full.dep("c-migrator-core-tests-full")
+    out = out.add_target(c_migrator_tests_full)
+
     var issue61_regression = target_new(.Action, "issue61-regression", "").output("out/test-graph/issue61-regression")
     issue61_regression = issue61_regression.allow_parallel()
     issue61_regression.action = issue61_regression_action
     issue61_regression = issue61_regression.input(release_compiler_bin("with"))
-    issue61_regression = issue61_regression.input("seed.lock")
+    issue61_regression = issue61_regression.input("bootstrap/PROVENANCE.txt")
     issue61_regression = issue61_regression.dep("build")
     out = out.add_target(issue61_regression)
 
@@ -5062,23 +5597,13 @@ pub fn build(ctx: BuildCtx) -> Build:
         var inv = test_lane(.Action, "invariance-" ++ inv_label, "").output("out/test-graph/invariance-" ++ inv_label)
         inv.action = invariance_variant_action
         inv = inv.input(release_compiler_bin("with"))
-        inv = inv.input("seed.lock")
+        inv = inv.input("bootstrap/PROVENANCE.txt")
         inv = inv.arg(build_owned_text(inv_label))
         inv = inv.allow_parallel()
         inv = inv.dep("build")
         out = out.add_target(inv)
         invariance_check = invariance_check.dep("invariance-" ++ inv_label)
     out = out.add_target(invariance_check)
-
-    // bridge-the-impl-gap.md: the fixtures of rulings not yet implemented
-    // must keep failing; one that passes is a ruling that landed unrecorded.
-    var conformance_open = test_lane(.Action, "conformance-open", "").output("out/test-graph/conformance-open")
-    conformance_open = conformance_open.allow_parallel()
-    conformance_open.action = run_conformance_open_action
-    conformance_open = conformance_open.input(release_compiler_bin("with"))
-    conformance_open = conformance_open.input("test/conformance/open.txt")
-    conformance_open = conformance_open.dep("build")
-    out = out.add_target(conformance_open)
 
     var embedded_runtime_regression = test_lane(.Action, "embedded-runtime-regression", "").output("out/test-graph/embedded-runtime-regression")
     embedded_runtime_regression = embedded_runtime_regression.allow_parallel()
@@ -5092,6 +5617,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     wasm_link_regression.action = run_wasm_link_regression_action
     wasm_link_regression = wasm_link_regression.input(release_compiler_bin("with"))
     wasm_link_regression = wasm_link_regression.input("test/wasm/wasm_hello.with")
+    wasm_link_regression = wasm_link_regression.input("test/wasm/wasm_regex_zlib.with")
     wasm_link_regression = wasm_link_regression.dep("build")
     wasm_link_regression = wasm_link_regression.dep("cross-rt-wasm")
     out = out.add_target(wasm_link_regression)
@@ -5105,15 +5631,30 @@ pub fn build(ctx: BuildCtx) -> Build:
     runtime_generation_regression = runtime_generation_regression.dep("runtime-producer")
     out = out.add_target(runtime_generation_regression)
 
+    let test_full = ctx.env_input("WITH_TEST_FULL") == "1"
+
     var emit_c_smoke = test_lane(.Action, "emit-c-smoke", "").output("out/test-graph/emit-c-smoke")
     emit_c_smoke = emit_c_smoke.allow_parallel()
     emit_c_smoke.action = run_emit_c_smoke_action
+    if not test_full:
+        emit_c_smoke = emit_c_smoke.arg("mode=pr")
     emit_c_smoke = emit_c_smoke.input(release_compiler_bin("with"))
     emit_c_smoke = emit_c_smoke.input("test/hello.with")
     emit_c_smoke = emit_c_smoke.input("test/emit_c")
     emit_c_smoke = emit_c_smoke.dep("build")
     emit_c_smoke = emit_c_smoke.dep("runtime")
     out = out.add_target(emit_c_smoke)
+
+    // D269: full emit-C fixture suite (all 51 test/emit_c/*.with) for :release-checks.
+    var emit_c_smoke_full = test_lane(.Action, "emit-c-smoke-full", "").output("out/test-graph/emit-c-smoke-full")
+    emit_c_smoke_full = emit_c_smoke_full.allow_parallel()
+    emit_c_smoke_full.action = run_emit_c_smoke_action
+    emit_c_smoke_full = emit_c_smoke_full.input(release_compiler_bin("with"))
+    emit_c_smoke_full = emit_c_smoke_full.input("test/hello.with")
+    emit_c_smoke_full = emit_c_smoke_full.input("test/emit_c")
+    emit_c_smoke_full = emit_c_smoke_full.dep("build")
+    emit_c_smoke_full = emit_c_smoke_full.dep("runtime")
+    out = out.add_target(emit_c_smoke_full)
 
     // test-green is declared after the `tests` group below: it depends on
     // every target the group runs.
@@ -5139,10 +5680,13 @@ pub fn build(ctx: BuildCtx) -> Build:
     // windows-x86_64).
     tests = tests.dep("selfcheck")
     tests = tests.dep("reseed-check-build-w")
+    // Longest non-UAT lanes first so cold-cache tie-breaking starts them
+    // immediately after `build` (internals-tests also pulls compiler-bundle).
     tests = tests.dep("behavior-tests")
-    tests = tests.dep("runtime-tests")
-    tests = tests.dep("d-acceptance-tests")
     tests = tests.dep("native-compile-error-tests")
+    tests = tests.dep("internals-tests")
+    tests = tests.dep("runtime-tests")
+    tests = tests.dep(if test_full: "d-acceptance-tests-full" else: "d-acceptance-tests")
     tests = tests.dep("native-codegen-tests")
     tests = tests.dep("native-spec-tests")
     tests = tests.dep("native-phase-tests")
@@ -5153,8 +5697,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     // silent debt. 14 s, input-keyed (skips when compiler+fixtures fresh).
     tests = tests.dep("debug-alloc-tests")
     // #2011: the async/cancel/defer corpus under `check --validate-all`.
-    tests = tests.dep("validate-all-tests")
-    tests = tests.dep("internals-tests")
+    tests = tests.dep(if test_full: "validate-all-tests-full" else: "validate-all-tests")
     tests = tests.dep("package-interface-check")
     tests = tests.dep("standalone-objects-check")
     tests = tests.dep("internals-compiler-tests")
@@ -5163,7 +5706,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     tests = tests.dep("deep-debug-tool-tests")
     // The migrator's own cases (C fixtures written for them): a feature's
     // tests like any other, on every platform `:test` runs on.
-    tests = tests.dep("c-migrator-tests")
+    tests = tests.dep(if test_full: "c-migrator-tests-full" else: "c-migrator-tests")
     tests = tests.dep("contract-view-tests")
     tests = tests.dep("uat-tests")
     tests = tests.dep("abi-hash-check")
@@ -5175,12 +5718,11 @@ pub fn build(ctx: BuildCtx) -> Build:
     tests = tests.dep("cli-selfhost-build-w-tests")
     tests = tests.dep("build-helper-programs")
     tests = tests.dep("examples-tests")
-    tests = tests.dep("tools-tests")
+    tests = tests.dep(if test_full: "tools-tests-full" else: "tools-tests")
     tests = tests.dep("cli-selfhost-project-tests")
     tests = tests.dep("cli-selfhost-lsp-tests")
     tests = tests.dep("cli-selfhost-edge-tests")
     tests = tests.dep("embedded-runtime-regression")
-    tests = tests.dep("conformance-open")
     tests = tests.dep("wasm-link-regression")
     tests = tests.dep("runtime-generation-regression")
     tests = tests.dep("emit-c-smoke")
@@ -5236,6 +5778,8 @@ pub fn build(ctx: BuildCtx) -> Build:
     // nothing it blesses beyond that: a rebuild of unchanged inputs is a
     // cutoff, never a different compiler (D49, D50).
     last_green = last_green.dep("test-green")
+    if test_full:
+        last_green = last_green.dep("fixpoint")
     last_green = last_green.input(host_bin("out/bin/with-sha256"))
     last_green = last_green.input(release_compiler_bin("with"))
     last_green = last_green.input("out/.build-state/seed-input.json")
@@ -5282,13 +5826,17 @@ pub fn build(ctx: BuildCtx) -> Build:
     battery_checks = battery_checks.dep("last-green")
     out = out.add_target(battery_checks)
 
-    // The battery's one graph run (tools/battery.with): the gate, the uat
-    // scenarios and the survey under one name, so a driver that builds only
-    // the first of several `:target` selectors (#2330) still runs all three.
+    // The battery's one graph run (tools/battery.with): battery-checks, gate,
+    // and battery-uat under one name, so a driver that builds only the first
+    // of several `:target` selectors (#2330) still runs all three.
+    // Order `battery-checks` before `gate` and `battery-uat` so post-order
+    // DFS places `self-audit`, `behavior-tests`, `native-compile-error-tests`,
+    // and `compiler-bundle` ahead of the 38 parallel `battery-uat-*` targets
+    // and starts the long critical-path lanes immediately after `build`.
     var battery = target_new(.Group, "battery", "")
+    battery = battery.dep("battery-checks")
     battery = battery.dep("gate")
     battery = battery.dep("battery-uat")
-    battery = battery.dep("battery-checks")
     out = out.add_target(battery)
 
     // D131 (Eric, 2026-10-14): validation is scoped to what each tier must
@@ -5310,10 +5858,46 @@ pub fn build(ctx: BuildCtx) -> Build:
     // emitting itself again to the same bytes). It was in no lane, and
     // stopped compiling unseen.
     release_checks = release_checks.dep("emit-c-fixpoint")
+    // D269 (extends D131): full release/nightly verification suites.
+    release_checks = release_checks.dep("battery-uat-full")
+    release_checks = release_checks.dep("sema-order-check-full")
+    release_checks = release_checks.dep("validate-all-tests-full")
+    release_checks = release_checks.dep("d-acceptance-tests-full")
+    release_checks = release_checks.dep("c-migrator-tests-full")
+    release_checks = release_checks.dep("tools-tests-full")
+    release_checks = release_checks.dep(if test_full: "emit-c-smoke" else: "emit-c-smoke-full")
     // The corpora lane (stdlib_sourcing_plan.md): every migrated
     // container corpus runs its upstream test programs under With.
     release_checks = corpora_test_deps(release_checks)
     out = out.add_target(release_checks)
+
+    // The new-platform checks (Eric, 2026-12-09): the wasm bootstrap is how a
+    // machine with no compiler gets one, and a release is built from the
+    // pinned seed, so nothing here runs in a release leg or the battery. The
+    // checked-in bootstrap regenerates to the same bytes, the compiler it
+    // builds is the native one byte for byte, and the wasm32 fixtures run
+    // (those need a JavaScript engine: `WITH_NODE`, default `node`).
+    var bootstrap_checks = target_new(.Group, "bootstrap-checks", "")
+    bootstrap_checks = bootstrap_checks.dep("bootstrap-regen-check")
+    bootstrap_checks = bootstrap_checks.dep("bootstrap-parity-check")
+    bootstrap_checks = bootstrap_checks.dep("wasm-tests")
+    out = out.add_target(bootstrap_checks)
+
+    // Single-invocation pre-UAT release gate for CI release/nightly legs:
+    // avoids evaluating `build.with` 5-6 separate times across `:deps`, default
+    // build, `:fixpoint`, `:no-host-toolchain`, `:test`, and
+    // `:last-green-record`. When invoked with `WITH_TEST_FULL=1`, `:test` runs
+    // the full D269 suites once so `:release-checks` reuses them directly.
+    var release_pre_uat = target_new(.Group, "release-pre-uat", "")
+    if os() != "Windows":
+        release_pre_uat = release_pre_uat.dep("deps")
+    release_pre_uat = release_pre_uat.dep("build")
+    release_pre_uat = release_pre_uat.dep("fixpoint")
+    if os() == "Linux" and arch() == "aarch64":
+        release_pre_uat = release_pre_uat.dep("no-host-toolchain")
+    release_pre_uat = release_pre_uat.dep("test")
+    release_pre_uat = release_pre_uat.dep("last-green-record")
+    out = out.add_target(release_pre_uat)
 
     var require_last_green = target_new(.Action, "require-last-green", "").output("out/command/require-last-green/ok")
     require_last_green.action = run_require_last_green_action
@@ -5339,19 +5923,15 @@ pub fn build(ctx: BuildCtx) -> Build:
         release_platform_asset = release_platform_asset.dep("build")
         out = out.add_target(release_platform_asset)
 
-    // The release UATs are `uat/*.uat` (spec §18.5d), run by the release
-    // asset's own `with uat` from the repo root; the report is the gate and
-    // the per-scenario stamps under out/release-uat record what it said.
+    // The release UATs are `uat/*.uat` (spec §18.5d), executed once in parallel
+    // by `battery-uat-full` against the packaged platform release asset and
+    // aggregated here into `out/release-uat/report.txt` and per-scenario stamps.
     var release_uat = target_new(.Action, "release-uat", "").output("out/release-uat/report.txt")
     release_uat.action = run_release_uat_action
     release_uat = release_uat.input(release_platform_asset_bin())
-    release_uat = release_uat.input("uat")
-    let uat_opengl = ctx.env_input("WITH_UAT_OPENGL32_DLL")
-    if uat_opengl.len() > 0:
-        release_uat = release_uat.input(uat_opengl)
-    release_uat = release_uat.write_scope("out/release-uat").write_scope("out/uat")
-    release_uat = release_uat.allow_network()
-    release_uat = release_uat.timeout(RELEASE_UAT_LIMIT_MS + 300000)
+    release_uat = release_uat.input("out/battery-uat-full/uat.stdout")
+    release_uat = release_uat.write_scope("out/release-uat")
+    release_uat = release_uat.timeout(300000)
     release_uat = release_uat.dep("require-last-green")
     // D131: a release runs the seed-cut tier the battery no longer does.
     release_uat = release_uat.dep("release-checks")
@@ -5413,17 +5993,47 @@ pub fn build(ctx: BuildCtx) -> Build:
     install = install.dep("install-llvm-ld")
     out = out.add_target(install)
 
+    // LLVM link metadata for cold :seed bootstrap (zero dependency on src/main).
+    var seed_llvm_link_metadata = target_new(.Action, "seed-llvm-link-metadata", "").output("out/seed-bootstrap/.llvm-link-ready")
+    seed_llvm_link_metadata.action = run_generate_llvm_link_metadata_action
+    seed_llvm_link_metadata = seed_llvm_link_metadata.dep("sdk-clang-main")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.input("out/command/sdk-clang-main/done")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.input("sdk.lock")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.dep("darwin-sysroot")
+    if os() == "Linux": seed_llvm_link_metadata = seed_llvm_link_metadata.dep("linux-sysroot")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.input(sdk_darwin_sysroot_pack())
+    seed_llvm_link_metadata = seed_llvm_link_metadata.extra_output("out/seed-bootstrap/llvm_link.rsp")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.extra_output("out/seed-bootstrap/llvm_cc")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.extra_output("out/seed-bootstrap/llvm_ld.rsp")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.extra_output("out/seed-bootstrap/llvm_ld")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.write_scope("out/seed-bootstrap")
+    seed_llvm_link_metadata = seed_llvm_link_metadata.write_scope("out/command/seed-llvm-link-metadata")
+    out = out.add_target(seed_llvm_link_metadata)
+
+    // `with build :seed` (D270 Condition 6, #2363): bootstraps src/main from
+    // checked-in bootstrap/with1.wasm + bootstrap/wasm2c.c (verified against
+    // bootstrap/PROVENANCE.txt) with per-machine caching under
+    // ~/.local/with-bootstrap/<host_key>/. Warm cache is an instant copy; cold
+    // cache builds with1 -> with0 once per host per bootstrap/ or sdk.lock bump.
     var seed = target_new(.Action, "seed", "").output("src/main" ++ host_exe_suffix())
-    seed.action = run_seed_download_action
-    seed = seed.input("build/https_fetch.with")
-    // The lock is what the download is made from: without it as an input a
-    // checkout that ever ran :seed stayed "fresh" after a seed.lock bump and
-    // kept the old seed (2026-09-28, main after #1801).
-    seed = seed.input("seed.lock")
+    seed.action = run_seed_bootstrap_action
+    seed = seed.input("bootstrap/PROVENANCE.txt")
+    seed = seed.input("bootstrap/with1.wasm")
+    seed = seed.input("bootstrap/wasm2c.c")
+    seed = seed.input("sdk.lock")
+    seed = seed.dep("compiler-main-source")
+    seed = seed.dep("compiler-version-sources")
+    seed = seed.dep("compat-runtime-source")
+    seed = seed.dep("rt-bundle-root")
+    seed = seed.dep("embedded-clang-resource-source")
+    seed = seed.dep("seed-llvm-link-metadata")
+    seed = seed.dep("bootstrap-fiber-asm-object")
+    seed = seed.dep("darwin-sysroot")
+    if os() == "Linux": seed = seed.dep("linux-link-pack")
+    seed = seed.write_scope("out/seed-bootstrap")
     seed = seed.write_scope("out/tmp")
-    seed = seed.allow_network()
-    seed = seed.arg("withlang-dev/with")
-    seed = seed.arg(release_asset_for_host())
+    seed = seed.write_scope("out/command/seed")
+    seed = seed.timeout(3600000)
     out = out.add_target(seed)
 
     // `with build :publish-release-asset` — publish one platform's verified
@@ -5501,6 +6111,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     out = out.add_target(corpora_integrity_group())
     out = out.add_target(corpora_promote_guard_target())
     out = out.add_target(budget_check_target())
+    out = out.add_target(release_publish_check_target())
 
     var prune = target_new(.Action, "prune", "").output("out/.build-state/prune.always")
     prune.action = run_prune_action

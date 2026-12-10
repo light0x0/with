@@ -1,0 +1,19 @@
+//! expect-check-fail: returned ephemeral value may outlive its origin 'rs'
+// A2 / D272: `Gen.collect` over `gen fn -> &Res` yields `List[&Res]`
+// tied to `rs`; returning it past local `rs` is rejected statically.
+
+type Res { id: i32 }
+impl Drop for Res:
+    move fn drop(): ()
+
+gen fn yield_res(rs: &List[Res]) -> &Res:
+    for r in rs.iter():
+        yield r
+
+fn bad() -> List[&Res]:
+    var rs: List[Res] = []
+    rs.push(Res { id: 1 })
+    yield_res(&rs) |> collect()
+
+fn main:
+    let _ = bad()

@@ -505,7 +505,24 @@ controlled equivalent.
 ```
 extend List[T]:
     fn is_empty() -> bool: self.len() == 0
+
+extend[T] Iter[T]:
+    move fn map[U](f: fn(T) -> U) -> Mapped[T, U, Self]:
+        Mapped { inner: self, f }
 ```
+
+**Constrained trait extensions.** An `extend` block may name a trait (with
+optional generic parameters and `where` clauses, §11.2a): `extend[T] Iter[T]:`
+adds extension methods to every concrete type `I` that implements `Iter[T]`.
+Inside an extension of a trait, `Self` denotes the concrete implementing type
+at each call site — never an erased `dyn Trait` — so returning `Mapped[T, U,
+Self]` preserves the exact concrete type with static dispatch and zero boxing.
+An extension method of a trait cannot be called on a trait object (`dyn Trait`),
+because `Self` denotes the concrete implementing type and is unknown behind an
+erased `dyn Trait`. As in an `extend` of another package's type, members of the
+trait are called through `self.` (`self.next()`); fields of the unknown concrete
+`Self` are not accessible. Extension scope, precedence, and ambiguity follow
+§11.4.
 
 **Receiver mode is a keyword on the declaration; `self` is never written (D7).**
 A method's receiver is expressed by a prefix keyword on `fn`. The receiver value
@@ -572,7 +589,6 @@ fn Counter.zero() -> Counter: Counter { n: 0 }   // top level: associated
 receivers inside a `trait` body — are refused with a fix-it pointing to
 `fn` / `mut fn` / `move fn` (`with fix-ceremony --apply`, `with migrate-receivers`).
 Inside a `trait` body, `fn m(self: &Self)` remains the D7 read-receiver carve-out.
-See `docs/proposals/eliminate-self.md`.
 
 **Any owner type may be extended, primitives and `str` included — the
 receiver mode decides by-place behavior, not the owner's type (D12).** A `mut fn`
@@ -680,24 +696,31 @@ Pipelines are left-associative. Ordinarily, `x |> f(a)` desugars to
 place-preserving case for in-place mutation (D21):
 
 Stage lookup uses the piped value as a receiver when an applicable instance or
-extension method named `f` exists, so `x |> f(a)` resolves as `x.f(a)`; that
-method takes precedence over a same-named free function. When `x` is a sequence
-with no method named `f` and its canonical observing `.iter()` returns an
-iterator with an applicable `f`, the stage iterates `x` (§13.5, D142, D266) —
-so pipeline stage resolution tries the value's own applicable method first, then
-the iterator's applicable method, and then the ordinary free-function form
-`f(x, a)` (and `x.f(a)` resolves through the same first two steps).
+extension method named `f` exists (including constrained trait extensions in
+scope for traits the value's type implements, §9.5, §11.4), so `x |> f(a)`
+resolves as `x.f(a)`; that method takes precedence over a same-named free
+function. When `x` is a sequence with no method named `f`, does not implement
+`Iter` directly, and its shared view `&Self` implements `IntoIter` whose
+`Self.Iter` has an applicable `f` (inherent or extension in scope on the
+concrete iterator or on `Iter[T]`), the stage iterates `x` via
+`(&x).into_iter()` (§13.5, D142, D266) — so pipeline stage resolution tries
+the value's own applicable method first, then the observing iterator's
+applicable method, and then the ordinary free-function form `f(x, a)` (and
+`x.f(a)` resolves through the same first two steps).
 
-When ordinary pipeline resolution cannot apply a free function because the piped
-value does not satisfy its first parameter's iterator constraint, resolution is
-attempted with the value's canonical observing iterator. The resulting call must
-satisfy all ordinary type, ownership and applicability requirements. Ambiguity
-is an error.
+When ordinary pipeline resolution cannot apply a free function because the
+piped value (or any argument in an `Iter`-constrained parameter position,
+§13.5) does not satisfy its parameter's `Iter` constraint, resolution is
+attempted with the observing iterator returned by `IntoIter.into_iter()` on
+that argument's shared view (`&arg`). A consuming `IntoIter` on an owned
+collection is never selected implicitly. The resulting call must satisfy all
+ordinary type, ownership and applicability requirements. Ambiguity is an error.
 
 A generic method is applicable at a stage only when the stage can
 instantiate it: every type parameter is determined by the piped value,
-the stage's arguments, explicit type arguments, or the demand on the
-stage's result. A method the stage cannot instantiate does not take
+the stage's arguments, explicit type arguments (including bare-constructor
+completion, §11.2b), or the demand on the stage's result. A method the stage
+cannot instantiate does not take
 precedence: with a program `fn parse(text: str) -> Result[Ast, str]` in
 scope, `input |> parse` is that function, not `str.parse[T]`, whose `T`
 nothing at the stage determines; under a demand that determines it

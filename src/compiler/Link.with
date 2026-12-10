@@ -1,5 +1,7 @@
 use Archive
+use std.collections.HashMap
 use compiler.Runtime
+use compiler.LinkCommand
 use compiler.LinkDiagnostics
 use compiler.HostLibs
 use compiler.EmbeddedBundles
@@ -20,21 +22,6 @@ extern let with_embedded_cimport_stubs_o_end: u8
 extern let with_embedded_fiber_asm_o_start: u8
 extern let with_embedded_fiber_asm_o_end: u8
 
-type LinkStageEnvVar {
-    name: str,
-    value: str,
-}
-
-type LinkStageCommand {
-    linker: str,
-    args: List[str],
-    cwd: str,
-    env: List[LinkStageEnvVar],
-    inputs: List[str],
-    outputs: List[str],
-    cleanup_files: List[str],
-}
-
 type LinkStageResult {
     ok: bool,
     rc: i32,
@@ -45,17 +32,6 @@ type LinkStagePlan {
     ok: bool,
     command: LinkStageCommand,
 }
-
-fn link_stage_empty_command() -> LinkStageCommand:
-    LinkStageCommand {
-        linker: "",
-        args: [],
-        cwd: "",
-        env: [],
-        inputs: [],
-        outputs: [],
-        cleanup_files: [],
-    }
 
 fn link_stage_result_fail() -> LinkStageResult:
     LinkStageResult { ok: false, rc: 1, command: link_stage_empty_command() }
@@ -240,10 +216,6 @@ fn link_stage_collect_cleanup_files(extras: &List[str]):
             cleanup.push(with_str_clone_ref(extra))
     cleanup
 
-fn link_stage_cleanup_files(files: &List[str]):
-    for file in files:
-        let _remove = runtime_remove_file(file)
-
 fn link_stage_basename(path: &str) -> str:
     var last_slash = -1
     for i in 0..path.len():
@@ -334,6 +306,13 @@ impl LinkStageCommand:
         else:
             runtime_exec_argv(argv)
         link_stage_restore_env(saved)
+        // What this link wrote is settled before anything can start it
+        // (rt_settle_linked_image: the Windows mapped-page-writer deadlock).
+        if rc == 0:
+            for out in outputs:
+                if runtime_file_exists(out) != 0 and with_fs_settle_linked_image(out) != 0:
+                    with_eprint("error: could not flush the linked file " ++ out)
+                    return 1
         rc
 
 fn link_stage_make_link_command(linker: &str, obj_path: &str, bin_path: &str, extras: &List[str], link_libs: &List[str], link_args: &List[str]) -> LinkStageCommand:
@@ -467,6 +446,19 @@ fn link_stage_explicit_search_dirs(extras: &List[str], link_args: &List[str], sy
             else if args[i].starts_with("-L") and args[i].len() > 2: dirs.push(args[i].slice(2, args[i].len()))
     dirs
 
+// #1915: on Linux with the With sysroot, `__atomic_*` lives in compiler-rt's
+// builtins (`libclang_rt.builtins.a`), and the link pack carries `libatomic.a`
+// (`INPUT(-lclang_rt.builtins)`). When an explicit search dir carries the
+// builtins archive without `libatomic.a`, satisfy `atomic` / `-latomic` with
+// `libclang_rt.builtins.a` directly so a link never reaches for a host
+// `libatomic.so` or fails with `unable to find library -latomic`.
+fn link_stage_linux_atomic_builtin(explicit_dirs: &List[str], name: &str):
+    if name != "atomic": return ""
+    for dir in explicit_dirs:
+        let builtins = dir ++ "/libclang_rt.builtins.a"
+        if link_stage_file_exists(builtins): return builtins
+    ""
+
 // The link inputs for the libraries a program names: `-l<name>` for one a
 // directory the link names carries (a package's own archive never gives way
 // to a same-named host library) or `host_dirs` lacks, so the linker finds it
@@ -482,6 +474,11 @@ fn link_stage_linux_resolve_libs(host_dirs: &List[str], link_libs: &List[str], e
         var named = false
         for dir in explicit_dirs:
             if link_stage_linux_dir_carries(dir, name): named = true
+        if not named:
+            let atomic_builtin = link_stage_linux_atomic_builtin(explicit_dirs, name)
+            if atomic_builtin.len() > 0:
+                inputs.push(atomic_builtin)
+                continue
         let path = if named: "" else: host_library_path(host_dirs, name, link_stage_linux_arch())
         if path.len() == 0:
             inputs.push("-l" ++ name)
@@ -611,8 +608,14 @@ fn link_stage_make_linux_own_sysroot_command(linker: &str, sysroot: &str, obj_pa
         args.push(input)
         if not input.starts_with("-l"): inputs.push(input)
     if link_libs.len() > 0: args.push(link_stage_archive_group_marker(1, 0, 0))
+    let builtins_lib = lib ++ "/libclang_rt.builtins.a"
+    let atomic_fallback = if not link_stage_linux_dir_carries(lib, "atomic") and link_stage_file_exists(builtins_lib): builtins_lib else: ""
     for link_arg in link_args:
-        args.push(with_str_clone_ref(link_arg))
+        if link_arg == "-latomic" and atomic_fallback.len() > 0:
+            args.push(atomic_fallback)
+            inputs.push(atomic_fallback)
+        else:
+            args.push(with_str_clone_ref(link_arg))
     // libm, libpthread and libdl (separate libraries until glibc 2.34, and
     // the sysroot targets 2.28), libc (glibc's script: libc.so.6,
     // libc_nonshared, the dynamic linker), and compiler-rt where a gcc link
@@ -1598,12 +1601,54 @@ fn link_stage_undef_contains_symbol(undef: &str, name: &str) -> bool:
         return true
     link_stage_str_contains(undef, name)
 
+// Strip a single Mach-O leading underscore or COFF DLL-import `__imp_` prefix
+// from one symbol line so prefix/exact checks match C/`@[c_export]` names
+// without false-matching inside With's `__with_mod_<hash>__<name>` mangling
+// (e.g. `___with_mod_...__comp_clang_main_built_archive` must not match
+// libclang's `clang_` prefix, #921).
+fn link_stage_undef_strip_abi_prefix(sym: &str) -> str:
+    if sym.starts_with("__imp_"):
+        return sym.slice(6, sym.len())
+    if sym.len() > 0 and sym[0] == '_':
+        return sym.slice(1, sym.len())
+    sym.to_owned()
+
+fn link_stage_undef_has_symbol_prefix(undef: &str, prefix: &str) -> bool:
+    var start: i64 = 0
+    let n = undef.len()
+    while start < n:
+        var end = start
+        while end < n and undef[end] != '\n':
+            end = end + 1
+        if end > start:
+            let clean = link_stage_undef_strip_abi_prefix(undef.slice(start, end))
+            if clean.starts_with(prefix):
+                return true
+        start = end + 1
+    false
+
+fn link_stage_undef_has_exact_symbol(undef: &str, name: &str) -> bool:
+    var start: i64 = 0
+    let n = undef.len()
+    while start < n:
+        var end = start
+        while end < n and undef[end] != '\n':
+            end = end + 1
+        if end > start:
+            let clean = link_stage_undef_strip_abi_prefix(undef.slice(start, end))
+            if clean == name:
+                return true
+        start = end + 1
+    false
+
 // #1915: `nm -u` for a 64-bit Mach-O object, read here rather than from a
 // host `nm`: each undefined external symbol of LC_SYMTAB, one per line, as
 // nm prints them (with Mach-O's leading underscore). "<probe-failed>" when
 // the file is not a 64-bit little-endian Mach-O object this can read.
 fn link_stage_macho_undefined_symbols(path: &str) -> str:
-    let data = runtime_read_file(path)
+    link_stage_macho_undefined_symbols_bytes(runtime_read_file(path))
+
+fn link_stage_macho_undefined_symbols_bytes(data: &str) -> str:
     if data.len() < 32 or link_stage_read_u32_le(data, 0) != 0xfeedfacf:
         return "<probe-failed>"
     let size = data.len()
@@ -1654,7 +1699,9 @@ fn link_stage_read_u16_le(data: &str, offset: i64) -> i64:
 // not define, one per line: storage class EXTERNAL, section 0, value 0 (a
 // nonzero value is a common symbol). "<probe-failed>" when it is not one.
 fn link_stage_coff_undefined_symbols(path: &str) -> str:
-    let data = runtime_read_file(path)
+    link_stage_coff_undefined_symbols_bytes(runtime_read_file(path))
+
+fn link_stage_coff_undefined_symbols_bytes(data: &str) -> str:
     if data.len() < 20:
         return "<probe-failed>"
     let bigobj = link_stage_read_u16_le(data, 0) == 0 and link_stage_read_u16_le(data, 2) == 0xffff
@@ -1797,7 +1844,9 @@ fn link_stage_skip_wasm_limits(data: &str, offset: i64) -> i64:
     after_max
 
 fn link_stage_elf_undefined_symbols(path: &str) -> str:
-    let data = runtime_read_file(path)
+    link_stage_elf_undefined_symbols_bytes(runtime_read_file(path))
+
+fn link_stage_elf_undefined_symbols_bytes(data: &str) -> str:
     if data.len() < 64 or data[0] != 0x7f or data[1] != 'E' or data[2] != 'L' or data[3] != 'F':
         return "<not-elf>"
     // EI_CLASS ELFCLASS64, EI_DATA ELFDATA2LSB.
@@ -1864,6 +1913,78 @@ fn link_stage_object_format(obj_path: &str) -> str:
         return "coff"
     ""
 
+// Undefined symbols of a static archive (`!<arch>\n`), such as a multi-CGU
+// bundle `.o`: the union of every member object's undefined external symbols
+// minus every symbol defined by any member of the archive.
+fn link_stage_archive_undefined_symbols_bytes(data: &str) -> str:
+    if not data.starts_with("!<arch>\n"):
+        return "<not-archive>"
+    var long_names = ""
+    var at: i64 = 8
+    var defined: HashMap[str, i32] = [:]
+    let all_undefs = List[str].with_capacity(0)
+    var seen_undef: HashMap[str, i32] = [:]
+    while at + 60 <= data.len():
+        var name = runtime_raw_slice(data, at, at + 16).trim().to_owned()
+        let size = ar_parse_decimal(runtime_raw_slice(data, at + 48, at + 58))
+        var body = at + 60
+        var body_len = size
+        if size < 0 or body + size > data.len():
+            return "<probe-failed>"
+        if name.starts_with("#1/"):
+            let name_len = ar_parse_decimal(name.slice(3, name.len()))
+            if name_len < 0 or name_len > size:
+                return "<probe-failed>"
+            let raw = runtime_raw_slice(data, body, body + name_len)
+            let nul = raw.find("\0")
+            name = (if nul >= 0: raw.slice(0, nul) else: raw).to_owned()
+            body = body + name_len
+            body_len = size - name_len
+        else if name == "//":
+            long_names = runtime_raw_slice(data, body, body + size)
+            name = ""
+        else if name == "/" or name == "/SYM64/":
+            name = ""
+        else if name.starts_with("/"):
+            let offset = ar_parse_decimal(name.slice(1, name.len()))
+            let rest = long_names.slice(offset, long_names.len())
+            let end = rest.find("/\n")
+            name = (if end >= 0: rest.slice(0, end) else: rest.trim()).to_owned()
+        else if name.ends_with("/"):
+            name = name.slice(0, name.len() - 1).to_owned()
+        if name.len() > 0 and not name.starts_with("__.SYMDEF"):
+            let member = runtime_raw_slice(data, body, body + body_len)
+            var member_undef = "<probe-failed>"
+            var member_defs = List[str].with_capacity(0)
+            if member.len() >= 4 and link_stage_read_u32_le(member, 0) == 0xfeedfacf:
+                member_undef = link_stage_macho_undefined_symbols_bytes(member)
+                member_defs = extract_macho_symbols(member)
+            else if member.len() >= 4 and member[0] == 0x7f and member[1] == 'E' and member[2] == 'L' and member[3] == 'F':
+                member_undef = link_stage_elf_undefined_symbols_bytes(member)
+                member_defs = extract_elf_symbols(member)
+            else if member.len() >= 20:
+                let machine = link_stage_read_u16_le(member, 0)
+                if machine == 0x8664 or machine == 0xaa64 or machine == 0x14c or (machine == 0 and link_stage_read_u16_le(member, 2) == 0xffff):
+                    member_undef = link_stage_coff_undefined_symbols_bytes(member)
+                    member_defs = extract_coff_symbols(member)
+            if member_undef == "<probe-failed>" or member_undef == "<not-elf>":
+                return "<probe-failed>"
+            for def_sym in member_defs:
+                defined.insert(def_sym, 1)
+            for sym in member_undef.split("\n"):
+                if sym.len() > 0 and not seen_undef.contains(sym):
+                    seen_undef.insert(sym, 1)
+                    all_undefs.push(sym)
+        at = at + 60 + size + (size % 2)
+        while at % 8 != 0 and at + 60 <= data.len() and runtime_raw_slice(data, at + 58, at + 60) != "`\n":
+            at = at + 2
+    let out = StringBuilder.new()
+    for sym in all_undefs:
+        if not defined.contains(sym):
+            out.push_str(sym)
+            out.push_str("\n")
+    out.to_str()
+
 fn link_stage_undefined_symbols_for_object(obj_path: &str) -> str:
     // Every object is read in-process by the reader its own header names,
     // on any host (#1915, D81): no nm, the SDK's or the host's. A cross
@@ -1871,6 +1992,12 @@ fn link_stage_undefined_symbols_for_object(obj_path: &str) -> str:
     // x86_64 Windows host) went to a GNU nm that cannot read ARM64 COFF, or
     // to a bare llvm-nm.exe not on PATH, and the bundle could not record
     // the contracts it imports (#2780).
+    let raw = runtime_read_file(obj_path)
+    if raw.starts_with("!<arch>\n"):
+        let ar_syms = link_stage_archive_undefined_symbols_bytes(raw)
+        if ar_syms == "<probe-failed>":
+            with_eprint(f"warning: link: {obj_path} is a static archive this compiler cannot read for undefined symbols; linking every embedded bundle\n")
+        return ar_syms
     let format = link_stage_object_format(obj_path)
     if format == "macho":
         let symbols = link_stage_macho_undefined_symbols(obj_path)
@@ -1911,7 +2038,7 @@ fn link_stage_undefined_symbols_need_helpers_runtime(undef: &str) -> bool:
         return true
     if undef.len() == 0:
         return false
-    if link_stage_undef_contains_symbol(undef, "with_"):
+    if link_stage_undef_has_symbol_prefix(undef, "with_"):
         return true
     if link_stage_undef_contains_symbol(undef, "int_to_string"):
         return true
@@ -1926,9 +2053,9 @@ fn link_stage_undefined_symbols_need_fiber_runtime(undef: &str) -> i32:
         return 0
     if undef.len() == 0:
         return 0
-    if link_stage_undef_contains_symbol(undef, "with_channel_"):
+    if link_stage_undef_has_symbol_prefix(undef, "with_channel_"):
         return 1
-    if link_stage_undef_contains_symbol(undef, "with_fiber_"):
+    if link_stage_undef_has_symbol_prefix(undef, "with_fiber_"):
         return 1
     0
 
@@ -1979,19 +2106,25 @@ fn link_stage_bundle_needed(manifest: &str, undef: &str) -> bool:
 fn link_stage_extract_blob(data: &str, path: &str) -> bool:
     if data.len() == 0:
         return true
-    let existing = runtime_read_file(path)
-    if existing.len() == data.len() and existing == data:
-        return false
-    let tmp_path = path ++ f".{runtime_getpid()}.{runtime_clock_nanos()}.tmp"
-    if runtime_write_file(tmp_path, data) != 0:
-        return true
-    if runtime_rename(tmp_path, path) != 0:
-        runtime_remove_file(tmp_path)
-        let after = runtime_read_file(path)
-        if after.len() == data.len() and after == data:
+    // Many compiles extract the same object at once: a test lane right after
+    // a new compiler is built finds none of its objects extracted. On
+    // Windows a rename onto a file another process has open fails, and for
+    // that moment the file cannot be read either (windows-x86_64 trial,
+    // 2026-12-09: "could not extract embedded bundle 'zlib'" in one of
+    // sixteen parallel compiles). The object is extracted when it holds
+    // these bytes, whoever wrote them; a rename that lost is tried again.
+    for _ in 0..50:
+        let existing = runtime_read_file(path)
+        if existing.len() == data.len() and existing == data:
             return false
-        return true
-    false
+        let tmp_path = path ++ f".{runtime_getpid()}.{runtime_clock_nanos()}.tmp"
+        if runtime_write_file(tmp_path, data) != 0:
+            return true
+        if runtime_rename(tmp_path, path) == 0:
+            return false
+        runtime_remove_file(tmp_path)
+        runtime_nanosleep(20000000)
+    true
 
 // The extracted objects of every embedded bundle the program needs, in index
 // order. A needed bundle whose abi-sha or target differs from this link's,
@@ -2112,6 +2245,10 @@ fn link_stage_runtime_root_bundle_object() -> str:
         return ""
     dir ++ "/rt.o"
 
+fn link_stage_extracted_bundle_obj_path(tmp_dir: &str, name: &str, bundle_target: &str, manifest_wi_sha: &str, data: &str) -> str:
+    let sha_tag = if manifest_wi_sha.len() > 16: manifest_wi_sha.slice(0, 16) else: manifest_wi_sha
+    tmp_dir ++ "/wo_" ++ name ++ "_" ++ bundle_target ++ "_" ++ sha_tag ++ f"_{data.len()}_{with_str_hash(data)}.o"
+
 fn link_stage_select_embedded_bundles(undef: &str, needs_runtime: bool) -> List[str]:
     let out: List[str] = []
     let count = embedded_bundle_count()
@@ -2196,14 +2333,19 @@ fn link_stage_select_embedded_bundles(undef: &str, needs_runtime: bool) -> List[
                 let failed: List[str] = []
                 failed.push(LINK_BUNDLE_FAILED())
                 return failed
-            // The extracted object is named by the bundle it is (its interface
-            // sha): every compiler process shares this directory, two generations
-            // included (the drop audit runs the seed beside the candidate), and one
-            // path for both handed a link the other generation's object (#761's
-            // mixed-generation class; on one layout the module hashes agreed and
-            // hid it).
-            let obj_path = tmp_dir ++ "/wo_" ++ name ++ "_" ++ manifest_wi_sha.slice(0, 16) ++ ".o"
+            // The extracted object is named by the bundle, its target, its
+            // interface sha and its own bytes (length and hash): every
+            // compiler process shares this directory. Two generations run
+            // side by side (the drop audit and a test given WITH run the
+            // seed beside the candidate) and can share an interface while
+            // their objects differ; under the interface sha alone each
+            // rewrote the other's file, and on Windows the rename onto a
+            // file the other's linker held open failed ("could not extract
+            // embedded bundle 'zlib'", git_free_gates_test, 2026-12-09).
+            // bundle_target keeps a cross-target extraction from replacing a
+            // native link's object with a foreign COFF/ELF/Wasm one.
             let data = link_stage_embedded_obj_slice(embedded_bundle_object_start(bi) as *const u8, embedded_bundle_object_end(bi) as *const u8)
+            let obj_path = link_stage_extracted_bundle_obj_path(tmp_dir, name, bundle_target, manifest_wi_sha, data)
             if runtime_mkdir_p(tmp_dir) != 0 or link_stage_extract_blob(data, obj_path):
                 with_eprint("error: could not extract embedded bundle '" ++ name ++ "' to " ++ obj_path)
                 let failed: List[str] = []
@@ -2304,20 +2446,31 @@ fn link_stage_runtime_dir_embedded_mismatch(dir: &str) -> str:
         if embedded_bundle_name(bi) != "rt" or not embedded_bundle_present(bi) or not embedded_bundle_for_this_target(bi):
             continue
         let on_disk = runtime_read_file(dir ++ "/rt.o")
-        if on_disk.len() == 0: continue
         let embedded = link_stage_embedded_obj_slice(embedded_bundle_object_start(bi) as *const u8, embedded_bundle_object_end(bi) as *const u8)
-        if embedded.len() != on_disk.len() or embedded != on_disk:
-            return f"rt.o differs from the embedded rt slot ({on_disk.len()} bytes on disk, {embedded.len()} embedded)"
+        let why = link_stage_runtime_object_mismatch("rt.o", on_disk, embedded, true)
+        if why.len() > 0: return why
         compared += 1
     let names = ["cimport_stubs.o", "fiber_asm.o"]
     for name in names:
         let on_disk = runtime_read_file(dir ++ "/" ++ name)
         if on_disk.len() == 0: continue
-        let embedded = link_stage_embedded_runtime_object(name)
-        if embedded.len() != on_disk.len() or embedded != on_disk:
-            return f"{name} differs from the embedded one ({on_disk.len()} bytes on disk, {embedded.len()} embedded)"
+        let why = link_stage_runtime_object_mismatch(name, on_disk, link_stage_embedded_runtime_object(name), false)
+        if why.len() > 0: return why
         compared += 1
     if compared == 0: "it holds none of rt.o, cimport_stubs.o, fiber_asm.o" else: ""
+
+// One object of a runtime directory against the one this compiler embeds: ""
+// when they are the same bytes. The runtime bundle is `required`: a directory
+// that does not hold it yet is a set still being built, and the stubs that
+// are written first are the same bytes under every compiler, so they vouch
+// for nothing. A cold macOS CI build named out/bootstrap-lib as the runner's
+// root as soon as cimport_stubs.o was there, before rt.o (#3840).
+fn link_stage_runtime_object_mismatch(name: &str, on_disk: &str, embedded: &str, required: bool) -> str:
+    if on_disk.len() == 0:
+        return if required: f"{name} is not written yet: the set is still being built" else: ""
+    if embedded.len() != on_disk.len() or embedded != on_disk:
+        return f"{name} differs from the embedded one ({on_disk.len()} bytes on disk, {embedded.len()} embedded)"
+    ""
 
 // The generation that compiled a runtime object set, as the build recorded it
 // (build/compiler.with run_write_runtime_producer_action); "" when none is.
@@ -2483,6 +2636,11 @@ fn link_stage_make_archive(obj_path: &str) -> str:
     ar_path
 
 fn link_stage_make_archive_to_path(obj_path: &str, ar_path: &str) -> str:
+    let existing = runtime_read_file(obj_path)
+    if existing.starts_with("!<arch>\n"):
+        if runtime_write_file(ar_path, existing) == 0:
+            return with_str_clone_ref(ar_path)
+        return ""
     let members: List[str] = []
     members.push(with_str_clone_ref(obj_path))
     let rc = create_static_archive(ar_path, members)
@@ -2500,51 +2658,25 @@ fn link_stage_should_use_rt_core_from_undef(undef: &str) -> bool:
     if link_stage_undefined_symbols_need_llvm_bridge(undef):
         return false
     // If it uses c_import symbols or libc functions directly, use libc runtime
-    if link_stage_undef_contains_symbol(undef, "fopen"):
+    if link_stage_undef_has_exact_symbol(undef, "fopen"):
         return false
-    if link_stage_undef_contains_symbol(undef, "fwrite"):
+    if link_stage_undef_has_exact_symbol(undef, "fwrite"):
         return false
-    if link_stage_undef_contains_symbol(undef, "printf"):
+    if link_stage_undef_has_exact_symbol(undef, "printf"):
         return false
-    if link_stage_undef_contains_symbol(undef, "malloc"):
+    if link_stage_undef_has_exact_symbol(undef, "malloc"):
         return false
-    if link_stage_undef_contains_symbol(undef, "fclose"):
+    if link_stage_undef_has_exact_symbol(undef, "fclose"):
         return false
     // Check if it needs with_* symbols (which we provide in rt_core)
-    if link_stage_undef_contains_symbol(undef, "with_"):
+    if link_stage_undef_has_symbol_prefix(undef, "with_"):
         return true
     false
 
 fn link_stage_undefined_symbols_need_llvm_bridge(undef: &str):
-    link_stage_undef_contains_symbol(undef, "wl_") or
-        link_stage_undef_contains_symbol(undef, "LLVM") or
-        link_stage_undef_contains_symbol(undef, "clang_")
-
-fn link_stage_dirname(path: &str) -> str:
-    var last_slash = -1
-    for i in 0..path.len():
-        if path[i] == 47 or path[i] == 92: // '/' or '\'
-            last_slash = i as i32
-    if last_slash < 0:
-        return "."
-    path.slice(0, last_slash)
-
-fn link_stage_source_stem(source_path: &str) -> str:
-    var last_slash = -1
-    for i in 0..source_path.len():
-        if source_path[i] == 47 or source_path[i] == 92: // '/' or '\'
-            last_slash = i as i32
-    let base = if last_slash >= 0:
-        source_path.slice((last_slash + 1), source_path.len())
-    else:
-        with_str_clone_ref(source_path)
-    // The name up to its last dot: `hello.potato` is `hello`, `a.b.with` is
-    // `a.b`. A name with no dot is the whole name, and a leading dot is not
-    // an extension separator (`.hidden` stays `.hidden`).
-    var last_dot = -1
-    for i in 1..base.len():
-        if base[i] == '.': last_dot = i as i32
-    if last_dot > 0: base.slice(0, last_dot) else: base
+    link_stage_undef_has_symbol_prefix(undef, "wl_") or
+        link_stage_undef_has_symbol_prefix(undef, "LLVM") or
+        link_stage_undef_has_symbol_prefix(undef, "clang_")
 
 fn link_stage_sanitize_relative_dir(path: &str):
     var out = ""
@@ -2643,7 +2775,7 @@ fn link_stage_link_object_to_binary_plan_with_units(obj_path: &str, extra_object
     var rt_bundle_joined = false
     for bundle_object in bundle_objects:
         // The embedded slot's extraction, or the runtime root's own rt.o.
-        // The extracted runtime bundle is `wo_rt_<interface sha>.o` (named by
+        // The extracted runtime bundle is `wo_rt_<target>_<interface sha>.o` (named by
         // the bundle it is); a runtime root's is `rt.o`.
         let bundle_name = link_stage_basename(bundle_object)
         if (bundle_name.starts_with("wo_rt_") and bundle_name.ends_with(".o")) or bundle_name == "rt.o":
