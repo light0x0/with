@@ -2266,41 +2266,45 @@ fn run_debug_alloc_tests_action(ctx: ActionCtx) -> i32:
     if br.rc != 0:
         ctx.diagnostics().error(f"debug-alloc-tests: driver build failed rc={br.rc}; stderr={berr}")
 
-    let fixtures = fs.list_files("test/debug_alloc")
-    let cout = build_project_abs(root, build_project_join(out_dir, "check.stdout"))
-    let cerr = build_project_abs(root, build_project_join(out_dir, "check.stderr"))
-    // Batch fixture paths to stay well below Windows CreateProcess's 32767-char
-    // command-line limit (portable-limits) even in long worktree paths.
+    // Fixture paths go in batches that stay well below Windows
+    // CreateProcess's 32767-char command-line limit (portable-limits) even
+    // in long worktree paths.
     let budget: i64 = 16000
-    var batch = List[str].new()
-    batch.push(build_owned_text(driver_bin))
-    batch.push("check")
-    batch.push(build_owned_text(compiler))
+    var batches = []
+    var batch = []
     var used: i64 = 0
-    var batch_count: i32 = 0
-    for i in 0..fixtures.len():
-        let p = fixtures[i]
-        if p.ends_with(".with"):
-            let abs = build_project_abs(root, p)
-            if used > 0 and used + abs.len() + 3 > budget:
-                let lane_timeout_ms = 60000 + batch_count * 60000
-                let cr = ctx.process_runner().run_capture_cwd(batch, cout, cerr, lane_timeout_ms, root)
-                if cr.rc != 0:
-                    ctx.diagnostics().error(f"debug-alloc-tests: lane failed rc={cr.rc}\n" ++ cr.stdout)
-                batch = List[str].new()
-                batch.push(build_owned_text(driver_bin))
-                batch.push("check")
-                batch.push(build_owned_text(compiler))
-                used = 0
-                batch_count = 0
-            used = used + abs.len() + 3
-            batch.push(abs)
-            batch_count = batch_count + 1
-    if batch_count > 0:
-        let lane_timeout_ms = 60000 + batch_count * 60000
-        let cr = ctx.process_runner().run_capture_cwd(batch, cout, cerr, lane_timeout_ms, root)
-        if cr.rc != 0:
-            ctx.diagnostics().error(f"debug-alloc-tests: lane failed rc={cr.rc}\n" ++ cr.stdout)
+    for p in fs.list_files("test/debug_alloc"):
+        if not p.ends_with(".with"): continue
+        let abs = build_project_abs(root, p)
+        if used > 0 and used + abs.len() + 3 > budget:
+            batches.push(batch)
+            batch = []
+            used = 0
+        used = used + abs.len() + 3
+        batch.push(abs)
+    if batch.len() > 0: batches.push(batch)
+
+    // check.stdout is every batch's output, in order. Each batch wrote the
+    // one file before, so a green lane's log showed only its last batch.
+    var log = ""
+    var failed = ""
+    for (n, fixtures) in batches.enumerate():
+        var argv = []
+        argv.push(build_owned_text(driver_bin))
+        argv.push("check")
+        argv.push(build_owned_text(compiler))
+        // A minute for the batch and a minute for each fixture in it.
+        var timeout_ms = 60000
+        for fixture in fixtures:
+            argv.push(build_owned_text(fixture))
+            timeout_ms = timeout_ms + 60000
+        let bout_n = build_project_abs(root, build_project_join(out_dir, f"check-{n}.stdout"))
+        let berr_n = build_project_abs(root, build_project_join(out_dir, f"check-{n}.stderr"))
+        let cr = ctx.process_runner().run_capture_cwd(argv, bout_n, berr_n, timeout_ms, root)
+        log = log ++ cr.stdout
+        if cr.rc != 0 and failed.len() == 0: failed = f"debug-alloc-tests: lane failed rc={cr.rc}\n" ++ cr.stdout
+    fs.write_text(build_project_join(out_dir, "check.stdout"), log)
+    if failed.len() > 0: ctx.diagnostics().error(failed)
     fs.write_text(build_project_join(out_dir, ".stamp"), "ok")
     0
 
@@ -2943,9 +2947,8 @@ fn run_ceremony_check_action(ctx: ActionCtx) -> i32:
 // CLAUDE.md "Ceremony is a design defect": tools/ceremony_census.with counts the
 // known ceremony patterns across the tree. The check measures the tree
 // against main's bar (a fall passes; a rise needs a grant in
-// build/ceremony-allowances.tsv). The bar itself is recorded and published
-// by `:install-user`'s fast path (src/main.with reseed_publish_ceremony_bar),
-// which never evaluates this graph.
+// build/ceremony-allowances.tsv). The bar is in the tree, at
+// docs/build/ceremony-bar.tsv: main's counts are a fact about the source.
 fn run_ceremony_census_action(ctx: ActionCtx) -> i32:
     let fs = ctx.fs()
     let out_dir = ctx.output()
@@ -5490,9 +5493,7 @@ pub fn build(ctx: BuildCtx) -> Build:
     // must agree with sdk.lock.
     var seed_driver = target_new(.Action, "seed-driver", "").output("out/command/seed-driver/ok")
     seed_driver.action = run_seed_driver_action
-    seed_driver = seed_driver.input("bootstrap/PROVENANCE.txt")
-    seed_driver = seed_driver.input("bootstrap/with1.wasm")
-    seed_driver = seed_driver.input("bootstrap/wasm2c.c")
+    seed_driver = seed_driver.input("seed.lock")
     seed_driver = seed_driver.input("sdk.lock")
     seed_driver = seed_driver.input(host_bin("out/bin/with-sha256"))
     for workflow in ctx.fs().list_files(".github/workflows"):
@@ -5958,8 +5959,8 @@ pub fn build(ctx: BuildCtx) -> Build:
     out = out.add_target(check_committed)
 
     // Run by the driver's fast path (src/main.with cli_fast_install_blessed),
-    // which never evaluates this graph: it gates, publishes the ceremony bar
-    // and installs. A dep added here is never run.
+    // which never evaluates this graph: it gates and installs. A dep added
+    // here is never run.
     out = out.add_target(install_compiler_target("install-user", release_compiler_bin("with"), "$HOME/.local/bin/with", "require-last-green"))
 
     out = out.add_target(install_compiler_target("install-compiler", release_compiler_bin("with"), "$INSTALL_BINDIR/with" ++ host_exe_suffix(), "build"))
@@ -6010,31 +6011,49 @@ pub fn build(ctx: BuildCtx) -> Build:
     seed_llvm_link_metadata = seed_llvm_link_metadata.write_scope("out/command/seed-llvm-link-metadata")
     out = out.add_target(seed_llvm_link_metadata)
 
-    // `with build :seed` (D270 Condition 6, #2363): bootstraps src/main from
-    // checked-in bootstrap/with1.wasm + bootstrap/wasm2c.c (verified against
-    // bootstrap/PROVENANCE.txt) with per-machine caching under
-    // ~/.local/with-bootstrap/<host_key>/. Warm cache is an instant copy; cold
-    // cache builds with1 -> with0 once per host per bootstrap/ or sdk.lock bump.
+    // `with build :seed`: src/main is the published compiler seed.lock pins,
+    // fetched and verified against the lock (Eric, 2026-12-09: a build and a
+    // release start from the previous seed, never from the wasm).
     var seed = target_new(.Action, "seed", "").output("src/main" ++ host_exe_suffix())
-    seed.action = run_seed_bootstrap_action
-    seed = seed.input("bootstrap/PROVENANCE.txt")
-    seed = seed.input("bootstrap/with1.wasm")
-    seed = seed.input("bootstrap/wasm2c.c")
-    seed = seed.input("sdk.lock")
-    seed = seed.dep("compiler-main-source")
-    seed = seed.dep("compiler-version-sources")
-    seed = seed.dep("compat-runtime-source")
-    seed = seed.dep("rt-bundle-root")
-    seed = seed.dep("embedded-clang-resource-source")
-    seed = seed.dep("seed-llvm-link-metadata")
-    seed = seed.dep("bootstrap-fiber-asm-object")
-    seed = seed.dep("darwin-sysroot")
-    if os() == "Linux": seed = seed.dep("linux-link-pack")
-    seed = seed.write_scope("out/seed-bootstrap")
+    seed.action = run_seed_download_action
+    seed = seed.input("build/https_fetch.with")
+    // The lock is what the download is made from: without it as an input a
+    // checkout that ever ran :seed stayed "fresh" after a seed.lock bump and
+    // kept the old seed (2026-09-28, main after #1801).
+    seed = seed.input("seed.lock")
     seed = seed.write_scope("out/tmp")
-    seed = seed.write_scope("out/command/seed")
-    seed = seed.timeout(3600000)
+    seed = seed.allow_network()
+    seed = seed.arg("withlang-dev/with")
+    seed = seed.arg(release_asset_for_host())
     out = out.add_target(seed)
+
+    // `with build :bootstrap-seed` (D270, #2363): the route for a machine with
+    // no published compiler. Builds a native compiler from the checked-in
+    // bootstrap/with1.wasm + bootstrap/wasm2c.c (verified against
+    // bootstrap/PROVENANCE.txt), cached per machine under
+    // ~/.local/with-bootstrap/<host_key>/. Its output is not src/main: the
+    // tree's seed is the pinned one, and a new platform's first seed is cut
+    // from what this builds.
+    var bootstrap_seed = target_new(.Action, "bootstrap-seed", "").output("out/seed-bootstrap/main" ++ host_exe_suffix())
+    bootstrap_seed.action = run_seed_bootstrap_action
+    bootstrap_seed = bootstrap_seed.input("bootstrap/PROVENANCE.txt")
+    bootstrap_seed = bootstrap_seed.input("bootstrap/with1.wasm")
+    bootstrap_seed = bootstrap_seed.input("bootstrap/wasm2c.c")
+    bootstrap_seed = bootstrap_seed.input("sdk.lock")
+    bootstrap_seed = bootstrap_seed.dep("compiler-main-source")
+    bootstrap_seed = bootstrap_seed.dep("compiler-version-sources")
+    bootstrap_seed = bootstrap_seed.dep("compat-runtime-source")
+    bootstrap_seed = bootstrap_seed.dep("rt-bundle-root")
+    bootstrap_seed = bootstrap_seed.dep("embedded-clang-resource-source")
+    bootstrap_seed = bootstrap_seed.dep("seed-llvm-link-metadata")
+    bootstrap_seed = bootstrap_seed.dep("bootstrap-fiber-asm-object")
+    bootstrap_seed = bootstrap_seed.dep("darwin-sysroot")
+    if os() == "Linux": bootstrap_seed = bootstrap_seed.dep("linux-link-pack")
+    bootstrap_seed = bootstrap_seed.write_scope("out/seed-bootstrap")
+    bootstrap_seed = bootstrap_seed.write_scope("out/tmp")
+    bootstrap_seed = bootstrap_seed.write_scope("out/command/bootstrap-seed")
+    bootstrap_seed = bootstrap_seed.timeout(3600000)
+    out = out.add_target(bootstrap_seed)
 
     // `with build :publish-release-asset` — publish one platform's verified
     // asset to a GitHub release, add-only (build/release_publish.with). The

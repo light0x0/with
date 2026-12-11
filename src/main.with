@@ -2182,6 +2182,13 @@ fn build_runner_link_root(root: &str) -> str:
     for i in 0..dirs.len():
         let dir = resolve_join(root, dirs[i])
         if with_fs_file_exists(dir ++ "/cimport_stubs.o") == 0: continue
+        // out/bootstrap-lib is written by several targets, and
+        // `prepare-bootstrap-link-root` stamps it when the last has. Without
+        // the stamp the directory is still being filled: in a fresh
+        // worktree the runner was linked the moment cimport_stubs.o
+        // appeared, against a directory missing std's objects, and the
+        // first build failed ("undefined symbol … std_process").
+        if dirs[i] == "out/bootstrap-lib" and with_fs_file_exists(dir ++ "/.prepared-link-root") == 0: continue
         // The link's own test for a root it is named (#1899). build.with does
         // not link the LLVM/Clang bridges, so any runtime root of this
         // generation (including one matching this compiler's embedded runtime
@@ -3335,9 +3342,6 @@ unsafe fn run_build_graph(root: &str, cfg: &ProjectConfig, graph: &BuildGraph, a
                 if not build_graph_quiet_times: build_graph_times_report(root, timed_names, timed_ns, timed_rss, with_clock_nanos() - run_t0)
                 return 1
             timing_name = ""
-        if build_graph_kind_removed(target.kind):
-            with_eprint("error: build.with target kind " ++ build_graph_kind_name(target.kind) ++ f" ({target.kind}) was removed; regenerate your build graph")
-            return 1
         if not build_graph_kind_valid(target.kind):
             with_eprint("error: invalid build.with target kind " ++ build_graph_kind_name(target.kind) ++ " for '" ++ target.name ++ "'")
             return 1
@@ -3950,8 +3954,7 @@ fn build_report_wall(target_name: &str, t0: i64):
 // graph machinery. (`:update-seed` is gone: src/main is the seed pinned in
 // seed.lock and only `with build :seed` writes it — the battery is driven by
 // the pinned seed, as CI is.) Because the graph never runs here, everything
-// a reseed publishes is published by this path: the compiler, its dSYM and
-// the ceremony census bar (green_publish_ceremony_bar).
+// a reseed publishes is published by this path: the compiler and its dSYM.
 
 // #745/#757: during the battery the release candidate only ever runs as a
 // spawned pure-compiler child (workers, tests). It first evaluates build.with
@@ -4075,7 +4078,6 @@ fn cli_fast_install_blessed(root: &str, target_name: &str) -> i32:
     let gate_rc = reseed_gate_smoke(root, compiler_path)
     if gate_rc != 0:
         return gate_rc
-    if green_publish_ceremony_bar(root, compiler_path, target_name): return 1
     // The .Install kind's own placement, never a write into the existing
     // file: truncating the installed, previously-executed binary in place
     // kept its inode, and macOS SIGKILLed the next launch (2026-09-22, after

@@ -5335,9 +5335,9 @@ impl Codegen:
         if rk == RvalueKind.RK_LEN:
             let ptr = mir_place_ptr(body, d0, false, 0)
             if ptr == 0:
-                return wl_const_int(wl_i64_type(context), 0, 0)
+                return mir_bug_undef(f"len rvalue {rval_id}: place {d0} has no address", wl_i64_type(context))
             if d0 < 0 or d0 >= body.place_locals.len():
-                return wl_const_int(wl_i64_type(context), 0, 0)
+                return mir_bug_undef(f"len rvalue {rval_id}: place {d0} is not a place of this body", wl_i64_type(context))
             let local_id = body.place_locals[d0]
             // #1587: the place's PROJECTED type — `len(_2.*)` on a `&str`
             // local read the pointer local's type and answered 0, so a range
@@ -5345,18 +5345,43 @@ impl Codegen:
             var place_ty = mir_place_projected_type(body, d0)
             if place_ty == 0:
                 let place_ty_opt = mir_local_types.get(local_id)
-                if not place_ty_opt.is_some():
-                    return wl_const_int(wl_i64_type(context), 0, 0)
-                place_ty = place_ty_opt.unwrap() as i64
+                if place_ty_opt.is_some():
+                    place_ty = place_ty_opt.unwrap() as i64
+                else:
+                    // A module-level array is no local of this body: its
+                    // length is its type's. Answering 0 made `TABLE[..]`
+                    // an empty slice.
+                    let place_sema_ty = mir_place_sema_type(body, d0)
+                    if place_sema_ty > 0:
+                        place_ty = mir_sema_type_to_llvm(place_sema_ty)
+                    if place_ty == 0:
+                        return mir_bug_undef(f"len rvalue {rval_id}: place {d0} has no type", wl_i64_type(context))
             if wl_get_type_kind(place_ty) == wl_array_type_kind():
                 return wl_const_int(wl_i64_type(context), wl_get_array_length(place_ty), 0)
             if wl_get_type_kind(place_ty) == wl_struct_type_kind() and wl_count_struct_elem_types(place_ty) > 1:
                 let loaded = wl_build_load(builder, place_ty, ptr)
                 return wl_build_extract_value(builder, loaded, 1)
-            return wl_const_int(wl_i64_type(context), 0, 0)
+            // A sequence a closure captured is held by its address: the
+            // length is the captured sequence's. A comprehension's body is
+            // such a closure (§13.6 through `FromIter.from_gen`), and over a
+            // slice it read no length here and built an empty list.
+            if wl_get_type_kind(place_ty) == wl_pointer_type_kind():
+                let held_sema = mir_place_sema_type(body, d0)
+                let seq_sema = mir_unwrap_ref_like_sema_type(held_sema)
+                let seq_ty = if seq_sema > 0: mir_sema_type_to_llvm(seq_sema) else: 0
+                if seq_ty != 0 and wl_get_type_kind(seq_ty) == wl_array_type_kind():
+                    return wl_const_int(wl_i64_type(context), wl_get_array_length(seq_ty), 0)
+                if seq_ty != 0 and wl_get_type_kind(seq_ty) == wl_struct_type_kind() and wl_count_struct_elem_types(seq_ty) > 1:
+                    let seq_ptr = wl_build_load(builder, wl_ptr_type(context), ptr)
+                    let loaded = wl_build_load(builder, seq_ty, seq_ptr)
+                    return wl_build_extract_value(builder, loaded, 1)
+            // A length is an array's count or a slice's second word. Anything
+            // else here was answered 0, and a comprehension over a slice
+            // parameter built an empty list without a word.
+            return mir_bug_undef(f"len rvalue {rval_id}: place {d0} of sema type {mir_place_sema_type(body, d0)} has LLVM type kind {wl_get_type_kind(place_ty)}, neither an array nor a slice", wl_i64_type(context))
 
         if rk == RvalueKind.RK_SLICE:
-            let base_ptr = mir_place_ptr(body, d0, false, 0)
+            var base_ptr = mir_place_ptr(body, d0, false, 0)
             if base_ptr == 0:
                 return mir_bug_undef(f"slice rvalue {rval_id}: place {d0} has no address", fallback_ty)
             var base_ty = mir_place_projected_type(body, d0)
@@ -5366,6 +5391,18 @@ impl Codegen:
                 if base_ty_opt.is_some():
                     base_ty = base_ty_opt.unwrap() as i64
             let base_sema_ty = mir_place_sema_type(body, d0)
+            // A module-level array is no local of this body: its layout is
+            // its type's (`DIRS[..]` was "slice base has no bounds metadata").
+            if base_ty == 0 and base_sema_ty > 0:
+                base_ty = mir_sema_type_to_llvm(base_sema_ty)
+            // A base a closure captured is held by its address (`arr[1..]`
+            // in a comprehension's body): the slice is of what it holds.
+            if base_ty != 0 and wl_get_type_kind(base_ty) == wl_pointer_type_kind():
+                let held = mir_unwrap_ref_like_sema_type(base_sema_ty)
+                let held_ty = if held > 0: mir_sema_type_to_llvm(held) else: 0
+                if held_ty != 0 and wl_get_type_kind(held_ty) != wl_pointer_type_kind():
+                    base_ptr = wl_build_load(builder, wl_ptr_type(context), base_ptr)
+                    base_ty = held_ty
             let i64_ty = wl_i64_type(context)
             let start_val = coerce_int(mir_eval_operand(body, d1, i64_ty), i64_ty)
             let end_val = coerce_int(mir_eval_operand(body, d2, i64_ty), i64_ty)
@@ -7681,6 +7718,53 @@ impl Codegen:
         if sema.get_generic_inst_arg_count(resolved) < 1:
             return 0
         sema.get_generic_inst_arg(resolved, 0)
+
+    // §4.4b: the constant table of a type's declared values, emitted once in
+    // this unit and only when a `values()` call needs it, and the slice of
+    // it the call yields.
+    mut fn mir_emit_type_values_call(body: &MirBody, dest_place: i32, next_bb: i32) -> bool:
+        if dest_place >= 0:
+            let slice_sema = sema.resolve_alias(mir_place_sema_type(body, dest_place) as TypeId)
+            let elem_sema = sema.resolve_alias(sema.get_type_d0(slice_sema) as TypeId) as i32
+            let slice_ty = mir_sema_type_to_llvm(slice_sema as i32)
+            let elem_ty = mir_sema_type_to_llvm(elem_sema)
+            if sema.get_type_kind(slice_sema) != TypeKind.TY_SLICE or slice_ty == 0 or elem_ty == 0:
+                had_error = 1
+                codegen_error_detail = f"BUG: `values()` was typed {slice_sema as i32}, not a slice of a type with a layout"
+                return true
+            let is_bool = sema.get_type_kind(elem_sema as TypeId) == TypeKind.TY_BOOL
+            let count = if is_bool: 2 else: sema.type_reflection_variant_count(elem_sema)
+            let elems = []
+            if is_bool:
+                elems.push(wl_const_int(elem_ty, 0, 0))
+                elems.push(wl_const_int(elem_ty, 1, 0))
+            else:
+                for vi in 0..count:
+                    let disc = sema.enum_variant_discriminant_for_type(elem_sema, sema.type_reflection_variant_name(elem_sema, vi))
+                    if wl_get_type_kind(elem_ty) == wl_integer_type_kind():
+                        elems.push(wl_const_int(elem_ty, disc, 1))
+                    else:
+                        let tag = [wl_const_int(wl_i32_type(context), disc, 1)]
+                        elems.push(wl_const_named_struct(elem_ty, list_data_i64(tag), 1))
+            let global_name = f"__with_values_{elem_sema}"
+            var table = wl_get_named_global(llmod, global_name)
+            if table == 0:
+                let table_ty = wl_array_type(elem_ty, count)
+                table = wl_add_global(llmod, table_ty, global_name)
+                wl_set_initializer(table, wl_const_array(elem_ty, list_data_i64(elems), count))
+                wl_set_global_constant(table, 1)
+                wl_set_linkage(table, wl_internal_linkage())
+            var slice = wl_get_undef(slice_ty)
+            slice = wl_build_insert_value(builder, slice, table, 0)
+            slice = wl_build_insert_value(builder, slice, wl_const_int(wl_i64_type(context), count as i64, 0), 1)
+            let local = body.place_locals[dest_place]
+            let slot = create_entry_alloca(slice_ty)
+            wl_build_store(builder, slice, slot)
+            mir_local_ptrs.insert(local, slot)
+            mir_local_types.insert(local, slice_ty)
+        if next_bb >= 0 and next_bb < mir_bb_values.len():
+            wl_build_br(builder, mir_bb_values[next_bb])
+        true
 
     mut fn mir_default_unreachable_bb_value() -> i64:
         if mir_default_unreachable_bbs.len() > 0:
@@ -12923,6 +13007,11 @@ impl Codegen:
                                     let gc_direct_next_val = mir_bb_values[next_bb]
                                     wl_build_br(builder, gc_direct_next_val)
                                 return true
+
+                // §4.4b: `T.values()`. The type is the element of the slice
+                // the call was typed as, concrete in this instantiation.
+                if gc_call_builtin == CallBuiltin.TypeValues:
+                    return mir_emit_type_values_call(body, dest_place, next_bb)
 
                 // Disc enum static methods: Direction.from_int(n)
                 if pool.kind(gc_callee_field as NodeId) == NodeKind.NK_FIELD_ACCESS:

@@ -842,6 +842,62 @@ for item in items:
     process(item)
 ```
 
+**Use product clauses for every combination.** List the sources in one
+header. The last one varies fastest, and a later one may use an earlier
+one's variable.
+
+```
+// ✗ a level of indentation per source
+for region in regions:
+    for tier in tiers:
+        for retry in [false, true]:
+            run_case(region, tier, retry)
+
+// ✓ idiomatic: the shape of the matrix is the header
+for region in regions, tier in tiers, retry in bool:
+    run_case(region, tier, retry)
+```
+
+A product loop is one loop: `break` leaves all of it and `continue` goes
+to the next combination. Nest the loops when an inner one needs its own
+`break`. An `else` after it runs when the body never ran, which is when
+any source was empty. A header takes no `if`; put the condition in the
+body. When a header is too long for the line, break it after a comma;
+`with fmt` lays it out one clause to a line.
+
+**Iterate a type by its name.** An enum whose variants carry no data
+implements `Values`: `Tier.values()` is its variants in declaration order,
+and the type's name in a loop means that call. `bool` implements it too.
+
+```
+enum Tier { Free | Pro | Enterprise }
+
+// ✗ a second copy of the declaration, to keep in step by hand
+for tier in [Tier.Free, Tier.Pro, Tier.Enterprise]:
+    check(tier)
+
+// ✓ idiomatic
+for tier in Tier:
+    check(tier)
+
+for region in regions, tier in Tier, trial in bool:
+    run_case(region, tier, trial)
+
+let count = Tier.values().len()
+```
+
+A function that enumerates the type it is given writes the bound, because
+that is a promise to its caller:
+
+```
+fn names[T: Values + Display]() -> List[str]:
+    [f"{v}" for v in T]
+```
+
+For an `@[flags]` enum the values are the named flags, not every
+combination. An enum with a payload variant has no list of values and is
+refused. `examples/enum-values.with` is a complete program.
+
 **Use comprehensions for transforms.**
 
 ```

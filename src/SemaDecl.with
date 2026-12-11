@@ -291,7 +291,8 @@ impl Sema:
             return ast.get_data0(impl_node as NodeId)
         owner_key_symbol_from(ast.get_data0(impl_node as NodeId), impl_node)
 
-    fn owner_key_symbol_from(owner: i32, decl: i32) -> i32:
+    fn owner_key_symbol_from(written: i32, decl: i32) -> i32:
+        let owner = owner_through_alias(written)
         if owner == 0 or not colliding_type_names.contains(owner):
             return owner
         let own_path = decl_source_path_for_node(decl)
@@ -302,6 +303,17 @@ impl Sema:
         if tid == 0:
             return owner
         type_identity_symbol_for_tid(owner, tid)
+
+    // An `impl` or `extend` written on an alias belongs to the type the alias
+    // names. A method is found by its receiver's type, never by a name that
+    // type was reached through: keyed by the alias's own name, the methods of
+    // `type Id = i64` + `extend Id:` were accepted and then found by nothing.
+    fn owner_through_alias(owner: i32) -> i32:
+        if owner == 0: return owner
+        let tid = lookup_named_type_visible(owner)
+        if tid == 0 or get_type_kind(tid as TypeId) != TypeKind.TY_ALIAS: return owner
+        let target = method_owner_symbol_for_type(tid)
+        if target != 0: target else: owner
 
     // The identity symbol of the registered declaration `tid` of `name_sym`,
     // from the candidate that registered it.
@@ -746,6 +758,15 @@ impl Sema:
                 let fn_name = ast.get_data0(decl)
                 if should_skip_trait_method(di, fn_name) == false:
                     collect_fn_decl(decl, is_local, di)
+                else:
+                    // The type has a method of this name of its own, so the
+                    // trait impl's was dropped here without a word and
+                    // failed later inside the compiler ("no finalized FnAbi
+                    // signature", "body index map mismatch").
+                    let owner_text = pool_resolve(method_decl_owner_key_symbol(decl, fn_name))
+                    let impl_at = impl_node_for_method_decl(decl)
+                    let trait_text = if impl_at != 0: pool_resolve(ast.get_data2(impl_at as NodeId)) else: "a trait"
+                    emit_error(f"`{owner_text}.{pool_resolve(method_decl_name_symbol(fn_name))}` is declared by the type itself and by `impl {trait_text}` for it; a type has one function of a name: rename the type's own, or call the trait's through a bound (§11)", decl)
             if kind == NodeKind.NK_EXTERN_FN:
                 collect_extern_fn(decl, is_local)
             if kind == NodeKind.NK_EXTERN_VAR:
@@ -821,6 +842,25 @@ impl Sema:
 
     mut fn resolve_deferred_non_generic_type_decls():
         resolve_deferred_non_generic_type_decls_range(0, ast.decl_count())
+
+    // Whether `target`, read through the structural types an alias is
+    // transparent to, reaches the alias `alias_tid`. Every alias resolved
+    // before this one is acyclic, so the walk ends.
+    fn alias_target_mentions(target: i32, alias_tid: i32) -> bool:
+        if target <= 0: return false
+        if target == alias_tid: return true
+        let kind = get_type_kind(target as TypeId)
+        if kind == TypeKind.TY_ALIAS or kind == TypeKind.TY_PTR or kind == TypeKind.TY_REF or kind == TypeKind.TY_ARRAY or kind == TypeKind.TY_SLICE:
+            return alias_target_mentions(get_type_d0(target as TypeId), alias_tid)
+        if kind == TypeKind.TY_TUPLE or kind == TypeKind.TY_FN or kind == TypeKind.TY_EXTERN_FN:
+            let extra_start = get_type_d0(target as TypeId)
+            for part in 0..get_type_d1(target as TypeId):
+                if alias_target_mentions(type_extra[extra_start + part], alias_tid): return true
+            return kind != TypeKind.TY_TUPLE and alias_target_mentions(get_type_d2(target as TypeId), alias_tid)
+        if kind == TypeKind.TY_GENERIC_INST:
+            for arg in 0..get_type_d2(target as TypeId):
+                if alias_target_mentions(get_generic_inst_arg(target, arg), alias_tid): return true
+        false
 
     fn type_has_unresolved_parts(tid: i32) -> i32:
         if tid <= 0:
@@ -951,6 +991,12 @@ impl Sema:
                 return
             let aliased_node = ast.get_extra(extra_start)
             let target_tid = resolve_type_expr(aliased_node)
+            if target_tid != 0 and alias_target_mentions(target_tid as i32, tid):
+                // An alias names a type that already exists; one that names
+                // itself names nothing, and every walk of it never ended.
+                let alias_name = pool_resolve(ast.get_data0(decl as NodeId))
+                emit_error_with_help(f"the alias `{alias_name}` refers to itself", aliased_node, f"an alias names a type that already exists; a recursive record is a declared type: `type {alias_name} {{ ... }}`")
+                return
             if target_tid != 0:
                 type_d0[tid] = target_tid as i32
             return
@@ -1540,8 +1586,23 @@ impl Sema:
                 else if vi > 0:
                     // An owned i64, not the element view: `view + 1` is
                     // computed at i32 (#1477).
-                    let prev_disc: i64 = disc_vals[vi - 1]
-                    let next = disc_auto_next(prev_disc, doubling, repr_bits, repr_signed)
+                    var prev_disc: i64 = disc_vals[vi - 1]
+                    // §4.4a: under @[flags] the next automatic value is the bit
+                    // above every bit an earlier variant uses. Doubling the
+                    // value before it made 6 follow a composite `RW = 3`,
+                    // which is `Write` and a new bit at once.
+                    if doubling:
+                        var used: i64 = 0
+                        for earlier in disc_vals: used = used | earlier
+                        var top: i64 = 0
+                        for shift in 0..63:
+                            let bit: i64 = 1 << shift
+                            if used & bit != 0: top = bit
+                        // Bit 63 used: nothing is above it, and the value
+                        // before stands so the range error names it.
+                        if used >= 0: prev_disc = top
+                    // After `None = 0` alone no bit is used yet: the first flag is 1.
+                    let next = if doubling and prev_disc == 0: ExactIntI64 { ok: 1, value: 1 } else: disc_auto_next(prev_disc, doubling, repr_bits, repr_signed)
                     if next.ok == 0:
                         let how = if doubling: "doubled (@[flags])" else: "auto-incremented"
                         emit_error(f"the {how} discriminant of variant `{pool_resolve(v_name)}` is past the range of {type_name(repr_type_tid)}: the variant before it, `{pool_resolve(variant_names[vi - 1])}`, is {disc_text(prev_disc, repr_signed)}", node)
@@ -2217,7 +2278,22 @@ impl Sema:
             let twin_dot = parsed_text.rfind(".")
             pool_intern(parsed_text[twin_dot + 1..parsed_text.len()])
         let method_owner_sym = method_decl_owner_symbol(node, parsed_fn_name)
+        if method_owner_sym != 0 and parsed_text.ends_with(".values") and impl_owner_type_sym_for_decl(node) == 0:
+            declared_values_fns.insert(method_owner_sym, node)
         let method_base_sym = intern_method_decl_base_symbol(node, parsed_fn_name)
+        // A type's own function and a trait impl's method of one name were
+        // one symbol with two bodies, and failed inside the compiler
+        // ("body index map mismatch", "no finalized FnAbi signature").
+        if method_owner_sym != 0 and not is_local:
+            let impl_node = impl_node_for_method_decl(node)
+            let from_trait_impl = impl_node != 0 and ast.get_data2(impl_node as NodeId) != 0
+            let earlier = owner_method_origins.get(method_base_sym) ?? 0
+            if earlier != 0 and (earlier < 0) != from_trait_impl:
+                let impl_at = if from_trait_impl: impl_node else: impl_node_for_method_decl(0 - earlier)
+                let trait_text = pool_resolve(ast.get_data2(impl_at as NodeId))
+                emit_error(f"`{pool_resolve(method_base_sym)}` is declared by the type itself and by `impl {trait_text}` for it; a type has one function of a name: rename the type's own, or call the trait's through a bound (§11)", node)
+                return
+            if earlier == 0: owner_method_origins.insert(method_base_sym, if from_trait_impl: 0 - node else: node)
         var fn_name = method_base_sym
         var dispatch_fn_name: i32 = 0
         if method_owner_sym != 0 and method_decl_is_extension(node) != 0:
@@ -2928,6 +3004,16 @@ impl Sema:
     mut fn register_method_sig_alias(node: i32, fn_sym: i32, parsed_fn_sym: i32, sig_idx: i32, decl_index: i32):
         if sig_idx < 0:
             return
+
+        // A tuple or a function type has no method table yet. Written through
+        // an alias, such a method was accepted and then found by nothing.
+        let written_owner = method_decl_owner_symbol(node, parsed_fn_sym)
+        let written_tid = if written_owner != 0: lookup_named_type_visible(written_owner) else: 0
+        if written_tid != 0 and get_type_kind(written_tid as TypeId) == TypeKind.TY_ALIAS:
+            let target_kind = get_type_kind(resolve_alias(written_tid as TypeId))
+            if target_kind == TypeKind.TY_TUPLE or target_kind == TypeKind.TY_FN or target_kind == TypeKind.TY_EXTERN_FN:
+                emit_error_with_help(f"`{pool_resolve(written_owner)}` is an alias for `{type_name(resolve_alias(written_tid as TypeId))}`, and a tuple or function type cannot carry methods", node, "declare a type to give it methods, or write a function that takes it")
+                return
 
         if register_extension_method_candidate(node, fn_sym, parsed_fn_sym, sig_idx, decl_index):
             return
@@ -3793,6 +3879,11 @@ impl Sema:
         // carry its canonical trait_idx and identity symbol everywhere downstream.
         let visible_trait_idx = if is_lang_trait: -1 else: lookup_trait_visible(trait_sym)
         let resolved_trait_idx = if is_lang_trait: -1 else if visible_trait_idx >= 0: visible_trait_idx else: trait_by_precedence(trait_sym, current_module_path, false)
+        // §4.4b: `Values` is the compiler's to implement.
+        if trait_name == "Values" and resolved_trait_idx >= 0 and resolved_trait_idx == lookup_trait_for_tier(trait_sym, true):
+            rejected_impl_nodes.insert(node, 1)
+            emit_error(f"`Values` cannot be implemented by hand for `{pool_resolve(type_name)}`: the compiler implements it for every enum none of whose variants carries a payload and for `bool`, and for nothing else (§4.4b)", node)
+            return
         if resolved_trait_idx >= 0:
             impl_decl_trait_idxs.insert(node, resolved_trait_idx)
         let trait_key = if resolved_trait_idx >= 0: trait_identity_symbol(resolved_trait_idx) else: trait_sym

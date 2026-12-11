@@ -1612,7 +1612,7 @@ pub fn run_cli_selfhost_one_liner_action(ctx: ActionCtx) -> i32:
     rc = bs_expect_cli_success_exact(ctx, compiler_path, "implicit-run-forwards-driver-flags", args, "-n\n5")
     if rc != 0: return rc
 
-    // sed/awk/coreutils/jq parity (017-oneliners-improve.md, 2026-09-03):
+    // sed/awk/coreutils/jq parity (the 2026-09-03 parity audit; its issues #957-#961 are closed):
     // every idiom that works today stays working. The rows that do not
     // are #957–#961; each joins here when its gap closes.
     let parity_in = "alpha 10 x\nbeta  20 y\ngamma 30 x\nSTART\ndelta 40 y\nEND\nalpha 10 x\n"
@@ -8354,22 +8354,15 @@ fn bs_check_build_w_comptime_evaluator(ctx: &ActionCtx, compiler_path: &str, bas
     if rc != 0: return rc
 
     // This tree's build layer, `:seed` under the evaluator: the tree's
-    // pinned src/main matches bootstrap/PROVENANCE.txt + host cache, so the
-    // action verifies it in place and never rebuilds.
+    // pinned src/main is the seed the lock names, so the action verifies it
+    // in place and never fetches.
     let seed_dir = bs_join(base_dir, "evaluator_seed")
-    let root_for_seed = ctx.project_info().project_root()
-    if fs.mkdir_all(bs_join(seed_dir, "src")) != 0 or fs.mkdir_all(bs_join(seed_dir, "bootstrap")) != 0:
+    if fs.mkdir_all(bs_join(seed_dir, "src")) != 0:
         return bs_fail(ctx, "could not create " ++ seed_dir)
     if fs.copy_file("build.with", bs_join(seed_dir, "build.with")) != 0:
         return bs_fail(ctx, "could not copy build.with into " ++ seed_dir)
-    if fs.copy_file("bootstrap/PROVENANCE.txt", bs_join(seed_dir, "bootstrap/PROVENANCE.txt")) != 0:
-        return bs_fail(ctx, "could not copy bootstrap/PROVENANCE.txt into " ++ seed_dir)
-    if fs.symlink(bs_abs(root_for_seed, "bootstrap/with1.wasm"), bs_join(seed_dir, "bootstrap/with1.wasm")) != 0:
-        return bs_fail(ctx, "could not link bootstrap/with1.wasm into " ++ seed_dir)
-    if fs.symlink(bs_abs(root_for_seed, "bootstrap/wasm2c.c"), bs_join(seed_dir, "bootstrap/wasm2c.c")) != 0:
-        return bs_fail(ctx, "could not link bootstrap/wasm2c.c into " ++ seed_dir)
-    if fs.copy_file("sdk.lock", bs_join(seed_dir, "sdk.lock")) != 0:
-        return bs_fail(ctx, "could not copy sdk.lock into " ++ seed_dir)
+    if fs.copy_file("seed.lock", bs_join(seed_dir, "seed.lock")) != 0:
+        return bs_fail(ctx, "could not copy seed.lock into " ++ seed_dir)
     // build.with's graph function reads the release version before any target.
     if fs.copy_file("src/version", bs_join(seed_dir, "src/version")) != 0:
         return bs_fail(ctx, "could not copy src/version into " ++ seed_dir)
@@ -9867,27 +9860,6 @@ fn bs_check_build_w_graph_v2(ctx: &ActionCtx, compiler_path: &str, case_dir: &st
         ctx.diagnostics().error("error: build_w_graph_v2 target selection outputs were wrong")
     0
 
-fn bs_check_removed_build_kind_diagnostic(ctx: &ActionCtx, compiler_path: &str, case_dir: &str) -> i32:
-    var rc = bs_write_project_manifest(ctx, case_dir, "removedkind")
-    if rc != 0: return rc
-    rc = bs_build_w_write_fixture(ctx, bs_join(case_dir, "src/main.with"), "fn main:\n    print(\"unused\")\n", ctx.target_name(), "removed kind source")
-    if rc != 0: return rc
-    let build_text =
-        "use std.build\n\n" ++
-        "fn removed_kind() -> BuildKind: 5 as BuildKind\n\n" ++
-        "pub fn build(ctx: BuildCtx) -> Build:\n" ++
-        "    var out = ctx.new_build()\n" ++
-        "    out = out.add_target(target_new(removed_kind(), \"old-generated-source\", \"\"))\n" ++
-        "    out.default(\"old-generated-source\")\n"
-    rc = bs_build_w_write_fixture(ctx, bs_join(case_dir, "build.with"), build_text, ctx.target_name(), "removed kind build.with")
-    if rc != 0: return rc
-    let result = bs_run_cli_capture_cwd(ctx, compiler_path, "build-w-removed-kind", bs_blob_to_args(bs_argv_append("", "build")), BS_HANG_GUARD_MS, case_dir)
-    if result.rc == 0:
-        ctx.diagnostics().error("error: build_w_removed_kind unexpectedly succeeded")
-    rc = bs_assert_contains(ctx, result.stderr, "removed_generated_source", "build_w_removed_kind")
-    if rc != 0: return rc
-    bs_assert_contains(ctx, result.stderr, "regenerate your build graph", "build_w_removed_kind")
-
 fn bs_check_build_w_action_target(ctx: &ActionCtx, compiler_path: &str, case_dir: &str) -> i32:
     var rc = bs_write_project_manifest(ctx, case_dir, "buildwaction")
     if rc != 0: return rc
@@ -10468,8 +10440,6 @@ pub fn run_cli_selfhost_build_w_action(ctx: ActionCtx) -> i32:
     rc = bs_check_comptime_string_budget(ctx, compiler_path, bs_join(base_dir, "comptime_string_budget"))
     if rc != 0: return rc
     rc = bs_check_build_w_graph_v2(ctx, compiler_path, bs_join(base_dir, "graph_v2"))
-    if rc != 0: return rc
-    rc = bs_check_removed_build_kind_diagnostic(ctx, compiler_path, bs_join(base_dir, "removed_kind"))
     if rc != 0: return rc
     rc = bs_check_build_w_action_target(ctx, compiler_path, bs_join(base_dir, "action"))
     if rc != 0: return rc
